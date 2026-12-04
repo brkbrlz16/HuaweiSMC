@@ -1,5 +1,5 @@
 /*
- * HuaweiSMC 0.1 - Huawei MateBook 16 (Ryzen 7 5800H) companion kext
+ * HuaweiSMC 0.2 - Huawei MateBook 16 (Ryzen 7 5800H) companion kext
  *
  * Two services in one kext:
  *
@@ -18,6 +18,12 @@
  *          "Off"
  *      - publishes diagnostics in ioreg (fans, temps, charger, backlight)
  *        every 50 ticks (5 s) if "Diagnostics" is true.
+ *      - 0.2 "FnLockSync": the EC Fn-lock follows macOS's
+ *        "Use F1, F2, etc. keys as standard function keys" (HIDFKeyMode).
+ *      - 0.2 "Controls": user space can set HWSMC-MicLED, HWSMC-KbdLevel and
+ *        HWSMC-KbdTimeout through IORegistryEntrySetCFProperty (hwsmc tool).
+ *      - 0.2 "Events": every Huawei event is sent to user-space listeners as
+ *        message kHWSMCMessageEvent with the event code as the argument.
  *
  * Needs SSDT-HWSMC.aml (helper methods on \_SB.WMIW).
  */
@@ -40,7 +46,7 @@
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.1"
+#define HWSMC_VERSION "0.2"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -60,10 +66,22 @@
 #define HID_PAGE_APPLE_TOPCASE 0xFF
 #define HID_USAGE_FN           0x03
 
+/* Message sent to user-space interest listeners for each Huawei event */
+#define kHWSMCMessageEvent iokit_vendor_specific_msg(0x101)
+
 enum GlobeMode { kGlobeOff = 0, kGlobeFnTap = 1, kGlobeHuaweiKey = 2 };
 
 class HuaweiSMCWMI;
 static HuaweiSMCWMI *volatile gWMI = nullptr;
+
+/* Per-method call statistics (0.2 diagnostics) */
+struct CallStat {
+    char     name[12];
+    uint32_t ok, fail, lastVal;
+    IOReturn lastRet;
+    uint64_t lastOkNs;
+};
+#define MAX_STATS 16
 
 static uint64_t nowNs()
 {
@@ -82,7 +100,21 @@ class HuaweiSMCWMI : public IOHIDEventService {
     IOACPIPlatformDevice *dev = nullptr;
     GlobeMode mode = kGlobeFnTap;
     bool diagnostics = true;
+    bool fnSync = true;
+    bool controls = true;
+    bool events = true;
+    bool ssdt = false;
     bool ready = false;
+
+    int32_t  macFKeyMode = -1;        /* last HIDFKeyMode seen from macOS */
+    CallStat stats[MAX_STATS] = {};
+    IOLock  *statLock = nullptr;
+    uint32_t nStats = 0;
+    uint32_t cntWakes = 0;
+    uint64_t lastWakeNs = 0;
+    void record(const char *name, int32_t arg, IOReturn r, uint32_t v);
+    void publishCallStats();
+    uint32_t cntSyncApply = 0, cntCtl = 0;
 
     /* Fn-lock tracking */
     int32_t  fnDesired = -1;          /* the state we keep the EC in */
@@ -102,12 +134,16 @@ class HuaweiSMCWMI : public IOHIDEventService {
     void publishCounters();
     void publishDiagnostics();
     void handleEvent(uint32_t code);
+    int32_t readFKeyMode();
+    bool boolProp(const char *key, bool def);
 
 public:
     IOService *probe(IOService *provider, SInt32 *score) override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     IOReturn message(UInt32 type, IOService *provider, void *argument = 0) override;
+    IOReturn setProperties(OSObject *properties) override;
+    void free() override;
 
     void sharedTick();                /* called from the power-button timer */
 
@@ -152,9 +188,57 @@ bool HuaweiSMCWMI::callInt(const char *name, uint32_t *out, int32_t arg)
     } else {
         r = dev->evaluateInteger(name, &v);
     }
+    record(name, arg, r, v);
     if (r != kIOReturnSuccess) return false;
     *out = v;
     return true;
+}
+
+void HuaweiSMCWMI::record(const char *name, int32_t arg, IOReturn r, uint32_t v)
+{
+    char key[12];
+    if (arg >= 0) snprintf(key, sizeof(key), "%s%d", name, (int)arg);
+    else          snprintf(key, sizeof(key), "%s", name);
+
+    if (!statLock) return;
+    IOLockLock(statLock);
+    CallStat *st = nullptr;
+    for (uint32_t i = 0; i < nStats; i++)
+        if (!strncmp(stats[i].name, key, sizeof(key))) { st = &stats[i]; break; }
+    if (!st && nStats < MAX_STATS) {
+        st = &stats[nStats++];
+        strlcpy(st->name, key, sizeof(st->name));
+    }
+    if (st) {
+        st->lastRet = r;
+        if (r == kIOReturnSuccess) { st->ok++; st->lastVal = v; st->lastOkNs = nowNs(); }
+        else st->fail++;
+    }
+    IOLockUnlock(statLock);
+}
+
+/* "acpi-calls" = { HFNG = "ok=.. fail=.. ret=0x.. val=.. age=..s", ... } */
+void HuaweiSMCWMI::publishCallStats()
+{
+    if (!statLock) return;
+    OSDictionary *d = OSDictionary::withCapacity(MAX_STATS);
+    if (!d) return;
+    uint64_t now = nowNs();
+    IOLockLock(statLock);
+    for (uint32_t i = 0; i < nStats; i++) {
+        char buf[96];
+        uint32_t age = stats[i].lastOkNs ? (uint32_t)((now - stats[i].lastOkNs) / 1000000000ULL) : 0xFFFFFFFF;
+        snprintf(buf, sizeof(buf), "ok=%u fail=%u ret=0x%x val=%u age=%us",
+                 stats[i].ok, stats[i].fail, (unsigned)stats[i].lastRet, stats[i].lastVal, age);
+        OSString *str = OSString::withCString(buf);
+        if (str) { d->setObject(stats[i].name, str); str->release(); }
+    }
+    IOLockUnlock(statLock);
+    setProperty("acpi-calls", d);
+    d->release();
+    setProperty("wakes", (unsigned long long)cntWakes, 32);
+    setProperty("seconds-since-wake",
+                (unsigned long long)(lastWakeNs ? (now - lastWakeNs) / 1000000000ULL : 0), 32);
 }
 
 void HuaweiSMCWMI::callVoid(const char *name, uint32_t arg)
@@ -209,6 +293,9 @@ void HuaweiSMCWMI::publishCounters()
     setProperty("fnlock-restored",   (unsigned long long)cntFnFix, 32);
     setProperty("fnlock-wake-resync",(unsigned long long)cntFnResync, 32);
     setProperty("fnlock-desired",    (unsigned long long)(fnDesired < 0 ? 0xFF : fnDesired), 32);
+    setProperty("fkeymode-macos",    (unsigned long long)(macFKeyMode < 0 ? 0xFF : macFKeyMode), 32);
+    setProperty("fnlock-sync-applied",(unsigned long long)cntSyncApply, 32);
+    setProperty("controls-applied",  (unsigned long long)cntCtl, 32);
 }
 
 void HuaweiSMCWMI::publishDiagnostics()
@@ -220,6 +307,14 @@ void HuaweiSMCWMI::publishDiagnostics()
     if (callInt("HKBG", &v))    setProperty("kbd-backlight-level", (unsigned long long)v, 32);
     if (callInt("HKTG", &v))    setProperty("kbd-backlight-timeout", (unsigned long long)v, 32);
     if (callInt("HFNG", &v))    setProperty("fnlock-state", (unsigned long long)v, 32);
+
+    /* EC-after-wake probes */
+    if (callInt("HPNG", &v))    setProperty("probe-ping", (unsigned long long)v, 32);   /* expect 23130 */
+    if (callInt("HECK", &v))    setProperty("probe-ec-ready", (unsigned long long)v, 32); /* expect 17 */
+    if (callInt("HRAW", &v, 0)) setProperty("probe-raw-04", (unsigned long long)v, 32);
+    if (callInt("HRAW", &v, 1)) setProperty("probe-raw-0f", (unsigned long long)v, 32);
+    if (callInt("HRAW", &v, 2)) setProperty("probe-raw-e9", (unsigned long long)v, 32);
+    if (callInt("HBVL", &v))    setProperty("probe-battery-mv", (unsigned long long)v, 32);
 
     OSObject *res = nullptr;
     if (dev && dev->evaluateObject("HSEN", &res) == kIOReturnSuccess && res) {
@@ -239,6 +334,7 @@ void HuaweiSMCWMI::publishDiagnostics()
         }
     }
     if (res) res->release();
+    publishCallStats();
 }
 
 void HuaweiSMCWMI::sendGlobe()
@@ -268,6 +364,8 @@ void HuaweiSMCWMI::handleEvent(uint32_t code)
     }
     IOLog("HuaweiSMC: event 0x%x\n", code);
     publishCounters();
+    if (events)
+        messageClients(kHWSMCMessageEvent, (void *)(uintptr_t)code, 0);
 }
 
 IOReturn HuaweiSMCWMI::message(UInt32 type, IOService *provider, void *argument)
@@ -284,6 +382,28 @@ IOReturn HuaweiSMCWMI::message(UInt32 type, IOService *provider, void *argument)
     return super::message(type, provider, argument);
 }
 
+/* macOS writes its keyboard settings into our "HIDEventServiceProperties".
+ * HIDFKeyMode 1 = "Use F1, F2, etc. as standard function keys" (EC Fn-lock 0),
+ * HIDFKeyMode 0 = media keys first (EC Fn-lock 1). Returns -1 if unknown. */
+int32_t HuaweiSMCWMI::readFKeyMode()
+{
+    int32_t v = -1;
+    OSObject *o = copyProperty("HIDEventServiceProperties");
+    OSDictionary *d = OSDynamicCast(OSDictionary, o);
+    if (d) {
+        OSNumber *n = OSDynamicCast(OSNumber, d->getObject("HIDFKeyMode"));
+        if (n) v = n->unsigned32BitValue() ? 1 : 0;
+    }
+    if (o) o->release();
+    if (v < 0) {
+        o = copyProperty("HIDFKeyMode");
+        OSNumber *n = OSDynamicCast(OSNumber, o);
+        if (n) v = n->unsigned32BitValue() ? 1 : 0;
+        if (o) o->release();
+    }
+    return v;
+}
+
 /* Runs every power-button tick (100 ms idle, 20 ms while the button is held). */
 void HuaweiSMCWMI::sharedTick()
 {
@@ -292,13 +412,42 @@ void HuaweiSMCWMI::sharedTick()
     uint64_t now = nowNs();
     bool resumed = lastTickNs && (now - lastTickNs) > 1500000000ULL;   /* gap > 1.5 s: we slept */
     lastTickNs = now;
+    bool changed = false;
+    if (resumed) {
+        cntWakes++;
+        lastWakeNs = now;
+        IOLog("HuaweiSMC: wake detected (#%u)\n", cntWakes);
+        if (diagnostics) publishDiagnostics();   /* snapshot right after wake */
+    }
 
+    /* 1. Follow macOS's function-key setting (no EC access unless it changes). */
+    if (fnSync) {
+        int32_t fk = readFKeyMode();
+        if (fk >= 0 && fk != macFKeyMode) {
+            macFKeyMode = fk;
+            int32_t want = fk ? 0 : 1;
+            if (want != fnDesired) {
+                fnDesired = want;
+                callVoid("HFNS", (uint32_t)fnDesired);   /* write now, so FnTap won't see a "tap" */
+                cntSyncApply++;
+            }
+            changed = true;
+        }
+        /* Without FnTap nobody reads the bit, so re-apply once after sleep. */
+        if (resumed && mode != kGlobeFnTap && fnDesired >= 0) {
+            callVoid("HFNS", (uint32_t)fnDesired);
+            cntFnResync++;
+            changed = true;
+        }
+    }
+
+    /* 2. Fn tap = Globe: watch the Fn-lock bit and put it back. */
     if (mode == kGlobeFnTap) {
         uint32_t fn;
         if (callInt("HFNG", &fn) && fn <= 1) {
             if (fnDesired < 0) {
                 fnDesired = (int32_t)fn;              /* adopt the boot state */
-                publishCounters();
+                changed = true;
             } else if ((int32_t)fn != fnDesired) {
                 callVoid("HFNS", (uint32_t)fnDesired);
                 if (resumed) {
@@ -307,19 +456,75 @@ void HuaweiSMCWMI::sharedTick()
                     cntFnFix++;
                     sendGlobe();                      /* a lone Fn tap */
                 }
-                publishCounters();
+                changed = true;
             }
         }
     }
 
+    if (changed) publishCounters();
+
     if (diagnostics && (tickCount % 50) == 1)
         publishDiagnostics();
+}
+
+/* User space (hwsmc tool / helper) sets controls through setProperties. */
+IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
+{
+    OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+    if (d && ready && controls && ssdt) {
+        bool handled = false;
+        IOReturn ret = kIOReturnSuccess;
+        OSObject *o;
+
+        if ((o = d->getObject("HWSMC-MicLED"))) {
+            handled = true;
+            OSNumber *n = OSDynamicCast(OSNumber, o);
+            OSBoolean *b = OSDynamicCast(OSBoolean, o);
+            if (n || b) {
+                uint32_t on = n ? (n->unsigned32BitValue() ? 1 : 0) : (b->isTrue() ? 1 : 0);
+                callVoid("HMUS", on);
+                setProperty("mic-led", (unsigned long long)on, 32);
+                cntCtl++;
+            } else ret = kIOReturnBadArgument;
+        }
+        if ((o = d->getObject("HWSMC-KbdLevel"))) {
+            handled = true;
+            OSNumber *n = OSDynamicCast(OSNumber, o);
+            if (n && n->unsigned32BitValue() <= 2) {
+                callVoid("HKBS", n->unsigned32BitValue());
+                cntCtl++;
+            } else ret = kIOReturnBadArgument;
+        }
+        if ((o = d->getObject("HWSMC-KbdTimeout"))) {
+            handled = true;
+            OSNumber *n = OSDynamicCast(OSNumber, o);
+            uint32_t v = n ? n->unsigned32BitValue() : 0xFFFFFFFF;
+            /* only the values PC Manager itself uses */
+            if (v == 0 || v == 5 || v == 10 || v == 15 || v == 30 || v == 60 || v == 300) {
+                callVoid("HKTS", v);
+                cntCtl++;
+            } else ret = kIOReturnBadArgument;
+        }
+        if (handled) {
+            publishCounters();
+            publishDiagnostics();
+            return ret;
+        }
+    }
+    return super::setProperties(properties);
+}
+
+bool HuaweiSMCWMI::boolProp(const char *key, bool def)
+{
+    OSBoolean *b = OSDynamicCast(OSBoolean, getProperty(key));
+    return b ? b->isTrue() : def;
 }
 
 bool HuaweiSMCWMI::start(IOService *provider)
 {
     dev = OSDynamicCast(IOACPIPlatformDevice, provider);
     if (!dev) return false;
+    statLock = IOLockAlloc();
 
     setProperty("build", HWSMC_VERSION);
 
@@ -329,19 +534,23 @@ bool HuaweiSMCWMI::start(IOService *provider)
         else if (m->isEqualTo("HuaweiKey")) mode = kGlobeHuaweiKey;
         else                                mode = kGlobeFnTap;
     }
-    OSBoolean *d = OSDynamicCast(OSBoolean, getProperty("Diagnostics"));
-    if (d) diagnostics = d->isTrue();
+    diagnostics = boolProp("Diagnostics", true);
+    fnSync      = boolProp("FnLockSync", true);
+    controls    = boolProp("Controls", true);
+    events      = boolProp("Events", true);
 
     /* SSDT present? */
     uint32_t probeVal;
-    bool ssdt = callInt("HACP", &probeVal);
+    ssdt = callInt("HACP", &probeVal);
     setProperty("ssdt-hwsmc", ssdt);
     if (!ssdt) IOLog("HuaweiSMC: SSDT-HWSMC methods not found, Fn and diagnostics disabled\n");
 
     if (!ssdt) {                       /* without the SSDT only HuaweiKey mode can work */
         if (mode == kGlobeFnTap) mode = kGlobeOff;
         diagnostics = false;
+        fnSync = false;
     }
+    setProperty("event-message-type", (unsigned long long)kHWSMCMessageEvent, 32);
     setProperty("globe-mode", mode == kGlobeOff ? "Off" : mode == kGlobeHuaweiKey ? "HuaweiKey" : "FnTap");
 
     publishIdentity();
@@ -361,6 +570,13 @@ void HuaweiSMCWMI::stop(IOService *provider)
     ready = false;
     if (gWMI == this) gWMI = nullptr;
     super::stop(provider);
+    /* statLock is freed in free(): a tick may still be finishing */
+}
+
+void HuaweiSMCWMI::free()
+{
+    if (statLock) { IOLockFree(statLock); statLock = nullptr; }
+    super::free();
 }
 
 /* ===================================================================== */

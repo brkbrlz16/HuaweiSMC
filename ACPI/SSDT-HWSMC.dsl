@@ -10,6 +10,9 @@ DefinitionBlock ("", "SSDT", 2, "HACK", "HWSMC", 0x00000000)
 {
     External (_SB_.WMIW, DeviceObj)
     External (_SB_.PCI0.LPC0.ECOK, MethodObj)        // 0 Arguments
+    External (_SB_.PCI0.LPC0.EC0_, DeviceObj)
+    External (_SB_.PCI0.LPC0.EC0_.OKEC, IntObj)
+    External (_SB_.BATT._BST, MethodObj)              // 0 Arguments
     External (_SB_.PCI0.LPC0.EC0_.FNLE, FieldUnitObj) // Fn-lock state + LED (byte 0x04 bit 1)
     External (_SB_.PCI0.LPC0.EC0_.ACPW, FieldUnitObj) // charger watts (0x0F)
     External (_SB_.PCI0.LPC0.EC0_.LFSV, FieldUnitObj) // left fan rpm (0xCB)
@@ -27,10 +30,60 @@ DefinitionBlock ("", "SSDT", 2, "HACK", "HWSMC", 0x00000000)
     External (_SB_.PCI0.LPC0.EC0_.MBNT, FieldUnitObj) // 0x19 mainboard
     External (_SB_.PCI0.LPC0.EC0_.BTMP, FieldUnitObj) // 0xAA battery
 
+    /* Our own small view of the EC, used only to test EC access after wake */
+    Scope (\_SB.PCI0.LPC0.EC0)
+    {
+        OperationRegion (HWER, EmbeddedControl, Zero, 0xFF)
+        Field (HWER, ByteAcc, NoLock, Preserve)
+        {
+            Offset (0x04),
+            HR04,   8,
+            Offset (0x0F),
+            HR0F,   8,
+            Offset (0xE9),
+            HRE9,   8
+        }
+    }
+
     Scope (\_SB.WMIW)
     {
+        /* ---- diagnostics (0.2) ---- */
+
+        /* Returns 0x5A5A without touching the EC: proves the method call works */
+        Method (HPNG, 0, NotSerialized)
+        {
+            Return (0x5A5A)
+        }
+
+        /* EC ready flag as the firmware sees it: (ECOK << 4) | OKEC */
+        Method (HECK, 0, NotSerialized)
+        {
+            Return (((\_SB.PCI0.LPC0.ECOK () << 0x04) | \_SB.PCI0.LPC0.EC0.OKEC))
+        }
+
+        /* Raw EC byte through our own region: Arg0 0 = 0x04, 1 = 0x0F, 2 = 0xE9 */
+        Method (HRAW, 1, NotSerialized)
+        {
+            If ((Arg0 == Zero))
+            {
+                Return (\_SB.PCI0.LPC0.EC0.HR04)
+            }
+            If ((Arg0 == One))
+            {
+                Return (\_SB.PCI0.LPC0.EC0.HR0F)
+            }
+            Return (\_SB.PCI0.LPC0.EC0.HRE9)
+        }
+
+        /* Battery voltage through the firmware's own _BST (mV) */
+        Method (HBVL, 0, NotSerialized)
+        {
+            Local0 = \_SB.BATT._BST ()
+            Return (DerefOf (Local0 [0x03]))
+        }
+
         /* Fn-lock: get (0/1), set (0/1). Returns 0xFF if the EC isn't ready. */
-        Method (HFNG, 0, Serialized)
+        Method (HFNG, 0, NotSerialized)
         {
             If (\_SB.PCI0.LPC0.ECOK ())
             {
@@ -39,7 +92,7 @@ DefinitionBlock ("", "SSDT", 2, "HACK", "HWSMC", 0x00000000)
             Return (0xFF)
         }
 
-        Method (HFNS, 1, Serialized)
+        Method (HFNS, 1, NotSerialized)
         {
             If (\_SB.PCI0.LPC0.ECOK ())
             {
@@ -48,7 +101,7 @@ DefinitionBlock ("", "SSDT", 2, "HACK", "HWSMC", 0x00000000)
         }
 
         /* Charger watts (0 = none / rejected) */
-        Method (HACP, 0, Serialized)
+        Method (HACP, 0, NotSerialized)
         {
             If (\_SB.PCI0.LPC0.ECOK ())
             {
@@ -58,7 +111,7 @@ DefinitionBlock ("", "SSDT", 2, "HACK", "HWSMC", 0x00000000)
         }
 
         /* Fan rpm: Arg0 = 0 left, 1 right */
-        Method (HFAN, 1, Serialized)
+        Method (HFAN, 1, NotSerialized)
         {
             If (\_SB.PCI0.LPC0.ECOK ())
             {
@@ -72,7 +125,7 @@ DefinitionBlock ("", "SSDT", 2, "HACK", "HWSMC", 0x00000000)
         }
 
         /* Temperatures (C): CPU, TC1, TCNC, TCGN, TCVN, DDR, TC2, MB, BATT */
-        Method (HSEN, 0, Serialized)
+        Method (HSEN, 0, NotSerialized)
         {
             Local0 = Package (0x09) {0, 0, 0, 0, 0, 0, 0, 0, 0}
             If (\_SB.PCI0.LPC0.ECOK ())
@@ -91,7 +144,7 @@ DefinitionBlock ("", "SSDT", 2, "HACK", "HWSMC", 0x00000000)
         }
 
         /* Keyboard backlight level 0/1/2 (0xFF = EC not ready) */
-        Method (HKBG, 0, Serialized)
+        Method (HKBG, 0, NotSerialized)
         {
             If (\_SB.PCI0.LPC0.ECOK ())
             {
@@ -100,7 +153,7 @@ DefinitionBlock ("", "SSDT", 2, "HACK", "HWSMC", 0x00000000)
             Return (0xFF)
         }
 
-        Method (HKBS, 1, Serialized)
+        Method (HKBS, 1, NotSerialized)
         {
             If ((\_SB.PCI0.LPC0.ECOK () && (Arg0 <= 0x02)))
             {
@@ -109,7 +162,7 @@ DefinitionBlock ("", "SSDT", 2, "HACK", "HWSMC", 0x00000000)
         }
 
         /* Keyboard backlight timeout (seconds, as set by Huawei PC Manager) */
-        Method (HKTG, 0, Serialized)
+        Method (HKTG, 0, NotSerialized)
         {
             If (\_SB.PCI0.LPC0.ECOK ())
             {
@@ -118,8 +171,17 @@ DefinitionBlock ("", "SSDT", 2, "HACK", "HWSMC", 0x00000000)
             Return (0xFFFF)
         }
 
+        /* Set keyboard backlight timeout in seconds (0 = never), as PC Manager does */
+        Method (HKTS, 1, NotSerialized)
+        {
+            If ((\_SB.PCI0.LPC0.ECOK () && (Arg0 <= 0xFFFF)))
+            {
+                \_SB.PCI0.LPC0.EC0.KBLD = Arg0
+            }
+        }
+
         /* Mic mute LED: 0 off, 1 on (for the later helper) */
-        Method (HMUS, 1, Serialized)
+        Method (HMUS, 1, NotSerialized)
         {
             If (\_SB.PCI0.LPC0.ECOK ())
             {
