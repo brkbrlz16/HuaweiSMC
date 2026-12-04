@@ -21,11 +21,12 @@
  *      - 0.2 "FnLockSync": the EC Fn-lock follows macOS's
  *        "Use F1, F2, etc. keys as standard function keys" (HIDFKeyMode).
  *      - 0.2 "Controls": user space can set HWSMC-MicLED and
- *        HWSMC-KbdTimeout through IORegistryEntrySetCFProperty (hwsmc tool).
+ *        HWSMC-KbdTimeout; 0.2.5 adds HWSMC-ChargeLimit (0 = off, 50..100) through IORegistryEntrySetCFProperty (hwsmc tool).
  *      - 0.2 "Events": every Huawei event is sent to user-space listeners as
  *        message kHWSMCMessageEvent with the event code as the argument.
  *
- * Needs SSDT-HWSMC.aml (helper methods on \_SB.WMIW).
+ * Since 0.2.5 no SSDT is needed: EC registers are read and written through
+ * macOS's own EC driver (EC0, PNP0C09).
  */
 
 #include <IOKit/IOLib.h>
@@ -33,6 +34,7 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <IOKit/hid/IOHIDEventService.h>
 #include <libkern/c++/OSArray.h>
@@ -56,12 +58,14 @@
 #define EC_LFSV     0xCB   /* 16-bit left fan rpm */
 #define EC_RFSV     0xCD   /* 16-bit right fan rpm */
 #define EC_KBBL     0xE9   /* backlight level 0/1/2 (status only) */
+#define EC_SCRS     0xB0   /* charge start threshold % */
+#define EC_TCRS     0xB1   /* charge stop threshold % */
 
 #ifndef kIOACPIMessageDeviceNotification
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.2.4"
+#define HWSMC_VERSION "0.2.5"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -105,15 +109,6 @@ static uint64_t nowNs()
     return t;                               /* NOTE: does not advance during sleep */
 }
 
-/* Wall-clock time: keeps running during sleep, so a gap between ticks shows a wake. */
-static uint64_t wallNs()
-{
-    clock_sec_t  sec;
-    clock_nsec_t nsec;
-    clock_get_calendar_nanotime(&sec, &nsec);
-    return (uint64_t)sec * 1000000000ULL + nsec;
-}
-
 /* ===================================================================== */
 /*                           HuaweiSMCWMI                                 */
 /* ===================================================================== */
@@ -124,12 +119,14 @@ class HuaweiSMCWMI : public IOHIDEventService {
     IOACPIPlatformDevice *dev = nullptr;
     IOACPIPlatformDevice *ec  = nullptr;      /* 0.2.3: EC0 (PNP0C09), read directly */
     uint32_t ecFindTries = 0;                 /* 0.2.4: EC0 registers after us; keep looking */
+    uint32_t chgStop = 0;                     /* 0.2.5: 0 = charge control off (never writes) */
+    uint32_t cntChgApply = 0;
+    void applyChargeLimit();
     GlobeMode mode = kGlobeFnTap;
     bool diagnostics = true;
     bool fnSync = true;
     bool controls = true;
     bool events = true;
-    bool ssdt = false;
     bool ready = false;
 
     int32_t  macFKeyMode = -1;        /* last HIDFKeyMode seen from macOS */
@@ -144,7 +141,11 @@ class HuaweiSMCWMI : public IOHIDEventService {
 
     /* Fn-lock tracking */
     int32_t  fnDesired = -1;          /* the state we keep the EC in */
-    uint64_t lastTickNs = 0;
+    volatile bool wakePending = false;
+    uint32_t wakeGraceTicks = 0;
+    IONotifier *pmNotifier = nullptr;
+    static IOReturn pmHandler(void *target, void *refCon, UInt32 messageType,
+                              IOService *provider, void *arg, vm_size_t argSize);
     uint32_t tickCount = 0;
 
     /* counters */
@@ -154,14 +155,12 @@ class HuaweiSMCWMI : public IOHIDEventService {
     uint32_t lastEvent = 0;
 
     bool callInt(const char *name, uint32_t *out, int32_t arg = -1);
-    unsigned callPkg(const char *name, uint32_t *vals, unsigned max);
     bool ecRead(uint8_t off, uint8_t *v);
     bool ecWrite(uint8_t off, uint8_t v);
     bool ecRead16(uint8_t off, uint32_t *v);
     bool fnGet(uint32_t *state);
     bool fnSet(uint32_t state);
     bool findEC();
-    void callVoid(const char *name, uint32_t arg);
     void sendGlobe();
     void publishIdentity();
     void publishCounters();
@@ -237,33 +236,6 @@ bool HuaweiSMCWMI::callInt(const char *name, uint32_t *out, int32_t arg)
     return true;
 }
 
-/* 0.2.2: read a method that returns a Package of integers. After a wake,
- * integer-returning methods came back as 0 (both evaluateInteger and
- * evaluateObject) while HSEN's Package stayed correct.
- * Returns the number of values read (0 on failure). */
-unsigned HuaweiSMCWMI::callPkg(const char *name, uint32_t *vals, unsigned max)
-{
-    if (!dev) return 0;
-    OSObject *res = nullptr;
-    IOReturn r = dev->evaluateObject(name, &res);
-    unsigned n = 0;
-    if (r == kIOReturnSuccess) {
-        OSArray *a = OSDynamicCast(OSArray, res);
-        if (a) {
-            for (unsigned i = 0; i < max && i < a->getCount(); i++) {
-                OSNumber *num = OSDynamicCast(OSNumber, a->getObject(i));
-                vals[i] = num ? num->unsigned32BitValue() : 0xFFFFFFFF;
-            }
-            n = a->getCount() < max ? a->getCount() : max;
-        } else {
-            r = kIOReturnBadArgument;
-        }
-    }
-    if (res) res->release();
-    record(name, -1, r, n ? vals[0] : 0);
-    return n;
-}
-
 /* ---------------- 0.2.3: direct EC access ----------------
  * After a wake, every value returned by our SSDT methods went bad (plain
  * integers came back 0, later even Packages), while the firmware's own
@@ -328,11 +300,6 @@ bool HuaweiSMCWMI::ecRead16(uint8_t off, uint32_t *v)
 
 bool HuaweiSMCWMI::fnGet(uint32_t *state)
 {
-    if (!ec && ssdt) {                                  /* until EC0 shows up */
-        uint32_t fn = 0xFF;
-        if (callPkg("HFNP", &fn, 1) == 1 && fn <= 1) { *state = fn; return true; }
-        return false;
-    }
     uint8_t b;
     if (!ecRead(EC_FNLOCK, &b)) return false;
     *state = (b >> 1) & 1;
@@ -341,7 +308,6 @@ bool HuaweiSMCWMI::fnGet(uint32_t *state)
 
 bool HuaweiSMCWMI::fnSet(uint32_t state)
 {
-    if (!ec && ssdt) { callVoid("HFNS", state); return true; }   /* until EC0 shows up */
     uint8_t b;
     if (!ecRead(EC_FNLOCK, &b)) return false;           /* keep the other bits */
     uint8_t nb = state ? (uint8_t)(b | 0x02) : (uint8_t)(b & ~0x02);
@@ -396,15 +362,6 @@ void HuaweiSMCWMI::publishCallStats()
                 (unsigned long long)(lastWakeNs ? (now - lastWakeNs) / 1000000000ULL : 0), 32);
 }
 
-void HuaweiSMCWMI::callVoid(const char *name, uint32_t arg)
-{
-    if (!dev) return;
-    OSNumber *n = OSNumber::withNumber((unsigned long long)arg, 32);
-    if (!n) return;
-    OSObject *params[1] = { n };
-    dev->evaluateObject(name, nullptr, params, 1);
-    n->release();
-}
 
 void HuaweiSMCWMI::publishIdentity()
 {
@@ -465,6 +422,10 @@ void HuaweiSMCWMI::publishDiagnostics()
     if (ecRead(EC_KBBL, &b))   setProperty("kbd-backlight-level", (unsigned long long)b, 32);
     if (ecRead16(EC_KBLD, &w)) setProperty("kbd-backlight-timeout", (unsigned long long)w, 32);
     if (ecRead(EC_MUTX, &b))   setProperty("mic-led-ec", (unsigned long long)b, 32);
+    /* Charge thresholds as the EC holds them (written by macOS via SSDT-CHLS
+     * or by PC Manager). Read only: the kext never writes them. */
+    if (ecRead(EC_SCRS, &b))   setProperty("charge-start-pct", (unsigned long long)b, 32);
+    if (ecRead(EC_TCRS, &b))   setProperty("charge-stop-pct",  (unsigned long long)b, 32);
 
     static const struct { const char *name; uint8_t off; } temps[9] = {
         { "cpu", 0x10 }, { "typec1", 0x12 }, { "tcnc", 0x13 }, { "tcgn", 0x15 }, { "tcvn", 0x16 },
@@ -478,11 +439,6 @@ void HuaweiSMCWMI::publishDiagnostics()
     }
     if (t) { setProperty("temperatures-c", t); t->release(); }
 
-    /* Evidence only: the SSDT path, if SSDT-HWSMC is still installed */
-    if (ssdt) {
-        uint32_t v;
-        if (callInt("HPNG", &v)) setProperty("ssdt-probe-ping", (unsigned long long)v, 32);   /* 23130 = fine */
-    }
     publishCallStats();
 }
 
@@ -564,16 +520,22 @@ void HuaweiSMCWMI::sharedTick()
         if (findEC() && diagnostics) publishDiagnostics();
     }
     uint64_t now = nowNs();
-    uint64_t wall = wallNs();
-    bool resumed = lastTickNs && wall > lastTickNs && (wall - lastTickNs) > 1500000000ULL; /* gap > 1.5 s: we slept */
-    lastTickNs = wall;
     bool changed = false;
-    if (resumed) {
+
+    /* 0.2.5: wakes come from macOS power notifications (the old clock-gap
+     * check also fired when the clock was set after boot). For 2 s after a
+     * wake, an Fn-lock change is restored quietly (no Globe). */
+    if (wakePending) {
+        wakePending = false;
+        wakeGraceTicks = 20;
         cntWakes++;
         lastWakeNs = now;
-        IOLog("HuaweiSMC: wake detected (#%u)\n", cntWakes);
+        IOLog("HuaweiSMC: wake (#%u)\n", cntWakes);
         if (diagnostics) publishDiagnostics();   /* snapshot right after wake */
+        changed = true;
     }
+    bool resumed = wakeGraceTicks > 0;
+    if (wakeGraceTicks) wakeGraceTicks--;
 
     /* 1. Follow macOS's function-key setting (no EC access unless it changes). */
     if (fnSync) {
@@ -620,6 +582,10 @@ void HuaweiSMCWMI::sharedTick()
 
     if (diagnostics && (tickCount % 50) == 1)
         publishDiagnostics();
+
+    /* Optional charge control: re-apply every 5 s if something else changed it */
+    if (chgStop && (tickCount % 50) == 25)
+        applyChargeLimit();
 }
 
 /* User space (hwsmc tool / helper) sets controls through setProperties. */
@@ -639,6 +605,21 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
                 uint32_t on = n ? (n->unsigned32BitValue() ? 1 : 0) : (b->isTrue() ? 1 : 0);
                 ecWrite(EC_MUTX, (uint8_t)on);
                 setProperty("mic-led", (unsigned long long)on, 32);
+                cntCtl++;
+            } else ret = kIOReturnBadArgument;
+        }
+        if ((o = d->getObject("HWSMC-ChargeLimit"))) {
+            handled = true;
+            OSNumber *n = OSDynamicCast(OSNumber, o);
+            uint32_t v = n ? n->unsigned32BitValue() : 0xFFFFFFFF;
+            if (v == 0) {                       /* off: stop enforcing, write nothing */
+                chgStop = 0;
+                setProperty("charge-control", (unsigned long long)0, 32);
+                cntCtl++;
+            } else if (v >= 50 && v <= 100) {
+                chgStop = v;
+                setProperty("charge-control", (unsigned long long)v, 32);
+                applyChargeLimit();
                 cntCtl++;
             } else ret = kIOReturnBadArgument;
         }
@@ -672,6 +653,38 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
     return super::setProperties(properties);
 }
 
+/* Optional charge control (off unless the user sets a limit with hwsmc).
+ * Rules (same as the CHLS v7.2 logic): stop 50..100, start = stop - 5,
+ * stop 100 -> 95/100 (Huawei fixed-100 mode). Never 0/0: that switches the
+ * EC to Huawei's smart mode (40/70). Writes start first, then stop, like SBTT. */
+void HuaweiSMCWMI::applyChargeLimit()
+{
+    if (!ec || chgStop < 50 || chgStop > 100) return;
+    uint8_t wantStop = (uint8_t)chgStop;
+    uint8_t wantStart = (uint8_t)(chgStop - 5);
+    uint8_t curStart, curStop;
+    if (!ecRead(EC_SCRS, &curStart) || !ecRead(EC_TCRS, &curStop)) return;
+    if (curStart == wantStart && curStop == wantStop) return;
+    if (ecWrite(EC_SCRS, wantStart) && ecWrite(EC_TCRS, wantStop)) {
+        cntChgApply++;
+        setProperty("charge-reapplied", (unsigned long long)cntChgApply, 32);
+        setProperty("charge-start-pct", (unsigned long long)wantStart, 32);
+        setProperty("charge-stop-pct",  (unsigned long long)wantStop, 32);
+        IOLog("HuaweiSMC: charge limit %u/%u applied (was %u/%u)\n",
+              wantStart, wantStop, curStart, curStop);
+    }
+}
+
+IOReturn HuaweiSMCWMI::pmHandler(void *target, void *refCon, UInt32 messageType,
+                                 IOService *provider, void *arg, vm_size_t argSize)
+{
+    HuaweiSMCWMI *self = static_cast<HuaweiSMCWMI *>(target);
+    if (self && (messageType == kIOMessageSystemWillPowerOn ||
+                 messageType == kIOMessageSystemHasPoweredOn))
+        self->wakePending = true;
+    return kIOReturnSuccess;
+}
+
 bool HuaweiSMCWMI::boolProp(const char *key, bool def)
 {
     OSBoolean *b = OSDynamicCast(OSBoolean, getProperty(key));
@@ -697,11 +710,6 @@ bool HuaweiSMCWMI::start(IOService *provider)
     controls    = boolProp("Controls", true);
     events      = boolProp("Events", true);
 
-    /* SSDT present? */
-    uint32_t probeVal;
-    ssdt = callInt("HPNG", &probeVal);          /* optional since 0.2.3 (evidence only) */
-    setProperty("ssdt-hwsmc", ssdt);
-
     /* EC0 sits under PCI0/LPC0 and is usually registered after us, so it is
      * looked up again on the tick until found (0.2.4). */
     if (!findEC()) setProperty("ec-direct", false);
@@ -714,6 +722,9 @@ bool HuaweiSMCWMI::start(IOService *provider)
 
     publishCounters();
     if (diagnostics) publishDiagnostics();
+    setProperty("charge-control", (unsigned long long)0, 32);
+    pmNotifier = registerPrioritySleepWakeInterest(&HuaweiSMCWMI::pmHandler, this, nullptr);
+    setProperty("wake-notifier", pmNotifier != nullptr);
     ready = true;
     gWMI = this;
     IOLog("HuaweiSMC %s: WMI service started (globe=%d)\n", HWSMC_VERSION, mode);
@@ -724,6 +735,7 @@ void HuaweiSMCWMI::stop(IOService *provider)
 {
     ready = false;
     if (gWMI == this) gWMI = nullptr;
+    if (pmNotifier) { pmNotifier->remove(); pmNotifier = nullptr; }
     super::stop(provider);
     /* statLock is freed in free(): a tick may still be finishing */
 }

@@ -5,6 +5,7 @@
 //   hwsmc status            show what the kext reports
 //   hwsmc kbdtimeout N      backlight timeout: 0 (never), 5, 10, 15, 30, 60, 300 s
 //   hwsmc micled 0|1        mic LED off / on
+//   hwsmc chargelimit off|50..100   kext-enforced charge limit (overrides macOS's while on)
 //   hwsmc mic               toggle mic mute (same as Fn+F7)
 //   hwsmc airplane          toggle airplane mode (same as Fn+F9)
 //
@@ -272,6 +273,11 @@ func attachToKext() -> Bool {
     IOObjectRelease(svc)
     if r != KERN_SUCCESS { hlog("could not listen to the kext (0x\(String(UInt32(bitPattern: r), radix: 16)))"); return false }
     hlog(String(format: "listening to HuaweiSMC events (message type 0x%08x)", eventMessageType))
+    let limit = defaults.integer(forKey: "chargeLimit")
+    if limit >= 50 && limit <= 100 {
+        setProp("HWSMC-ChargeLimit", limit)
+        hlog("re-applied charge limit \(limit)%")
+    }
     return true
 }
 
@@ -303,7 +309,8 @@ func status() {
                 "mic-led", "charger-watts", "fan-left-rpm", "fan-right-rpm", "temperatures-c",
                 "events-total", "event-last", "events-micmute", "events-airplane", "events-huaweikey",
                 "events-slowcharger", "controls-applied",
-                "wakes", "seconds-since-wake", "ec-direct", "ec-path", "ec-found-after-tries", "probe-raw-04", "mic-led-ec", "ssdt-probe-ping", "acpi-calls"]
+                "wakes", "seconds-since-wake", "ec-direct", "ec-path", "ec-found-after-tries", "wake-notifier", "probe-raw-04", "mic-led-ec",
+                "charge-start-pct", "charge-stop-pct", "charge-control", "charge-reapplied", "acpi-calls"]
     for k in keys {
         if let v = getProp(svc, k) { print("\(k): \(v)") }
     }
@@ -315,6 +322,7 @@ func usage() -> Never {
     usage: hwsmc status
            hwsmc kbdtimeout 0|5|10|15|30|60|300
            hwsmc micled 0|1
+           hwsmc chargelimit off|50..100
            hwsmc mic
            hwsmc airplane
            hwsmc daemon
@@ -335,6 +343,24 @@ case "kbdtimeout":
 case "micled":
     guard args.count == 3, let v = Int(args[2]), (0...1).contains(v) else { usage() }
     exit(setProp("HWSMC-MicLED", v) ? 0 : 1)
+case "chargelimit":
+    guard args.count == 3 else { usage() }
+    let v: Int
+    if args[2] == "off" { v = 0 }
+    else if let n = Int(args[2]), (50...100).contains(n) { v = n }
+    else { usage() }
+    defaults.set(v, forKey: "chargeLimit")
+    defaults.synchronize()
+    if setProp("HWSMC-ChargeLimit", v) {
+        if v == 0 {
+            print("Charge control off. macOS manages the charge limit again (applies from its next write, at the latest after a reboot).")
+        } else {
+            print("Charge limit \(v == 100 ? "100% (Huawei fixed-full: 95/100)" : "\(v)% (starts charging below \(v - 5)%)").")
+            print("Warning: while this is on, macOS's own charge limit setting is ignored.")
+        }
+        exit(0)
+    }
+    exit(1)
 case "mic":
     toggleMic()
 case "airplane":

@@ -1,10 +1,10 @@
 # HuaweiSMC
 
-Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 0.2.4 is an early step towards fans, temperatures and charger watts as SMC keys, a native keyboard backlight and Huawei hotkeys on macOS.
+Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 0.2.5 is an early step towards fans, temperatures and charger watts as SMC keys, a native keyboard backlight and Huawei hotkeys on macOS.
 
 It replaces **PWRBNotify**: the power-button code is included unchanged.
 
-## What 0.2.4 does
+## What 0.2.5 does
 
 | Feature | Where |
 |---|---|
@@ -15,7 +15,7 @@ It replaces **PWRBNotify**: the power-button code is included unchanged.
 | Mic mute on **Fn+F7**, mic LED follows the mute state | `hwsmc` helper |
 | Airplane mode on **Fn+F9** (Wi-Fi + Bluetooth off, restored after) | `hwsmc` helper |
 | Slow-charger notification (event 0x296) | `hwsmc` helper |
-| Fans, temperatures, charger watts, backlight, Fn-lock in ioreg every 5 s | kext (not SMC yet) |
+| Fans, temperatures, charger watts, backlight, Fn-lock, charge thresholds in ioreg every 5 s | kext (not SMC yet) |
 
 ### Fn-lock and the macOS setting
 
@@ -52,13 +52,14 @@ Install: `bash helper/install-helper.sh` (copies `hwsmc` to `/usr/local/bin` and
 hwsmc status                 what the kext reports
 hwsmc kbdtimeout 0|5|10|15|30|60|300   backlight timeout in seconds (0 = never)
 hwsmc micled 0|1             mic LED
+hwsmc chargelimit off|50..100  kext-enforced charge limit (see below)
 hwsmc mic                    toggle mic mute (same as Fn+F7)
 hwsmc airplane               toggle airplane mode (same as Fn+F9)
 ```
 
 ## Build
 
-Push to GitHub. The workflow builds on `macos-26-intel` with [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK), compiles the SSDT with `iasl`, and uploads `HuaweiSMC.zip` (kext, `SSDT-HWSMC.aml` and the `helper` folder).
+Push to GitHub. The workflow builds on `macos-26-intel` with [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK), and uploads `HuaweiSMC.zip` (kext and the `helper` folder).
 
 ## Install
 
@@ -67,8 +68,7 @@ Push to GitHub. The workflow builds on `macos-26-intel` with [MacKernelSDK](http
    - `BundlePath`: `HuaweiSMC.kext`
    - `ExecutablePath`: `Contents/MacOS/HuaweiSMC`
    - `PlistPath`: `Contents/Info.plist`
-3. Copy `SSDT-HWSMC.aml` to `EFI/OC/ACPI/` and add it under `ACPI → Add`.
-4. Reboot.
+3. Reboot. (Versions up to 0.2.4 used `SSDT-HWSMC.aml`; remove it and its `ACPI → Add` entry.)
 
 ## Verify
 
@@ -81,28 +81,46 @@ log show --last 10m --predicate 'eventMessage CONTAINS "HuaweiSMC"'
 
 In the `HuaweiSMCWMI` output, look for `ssdt-hwsmc = Yes`, `globe-mode`, `fan-left-rpm`, `charger-watts`, `temperatures-c`, `kbd-backlight-timeout` and the `events-*` counters.
 
-## How the kext talks to the EC (0.2.3)
+## How the kext talks to the EC
 
 The kext reads and writes EC registers directly through macOS's own EC driver
-(`readAddressSpace` / `writeAddressSpace` on the `PNP0C09` device). Earlier
-versions went through helper methods in `SSDT-HWSMC`, but after a wake every
-value returned by those methods went bad, while the firmware's own methods kept
-working.
+(`readAddressSpace` / `writeAddressSpace` on EC0, `PNP0C09`). EC0 is registered
+after the kext starts, so the kext looks for it once a second until found
+(normally the first try).
 
-`SSDT-HWSMC.aml` is now **optional**. If it is installed, the kext calls one of
-its methods every 5 s only as evidence (`ssdt-probe-ping`: 23130 = fine, 0 =
-the SSDT problem is back after a wake).
+Up to 0.2.4 the kext used helper methods in an SSDT (`SSDT-HWSMC`). After a
+wake, every value those methods returned went bad (constants included), while
+the firmware's own ACPI methods and direct EC access kept working. So the SSDT
+is gone.
 
-EC0 sits under `PCI0/LPC0` and is registered after the kext starts, so the
-kext keeps looking for it once a second (0.2.4); until then the Fn tap uses the
-SSDT path if it is installed. `hwsmc status` shows `ec-direct`, `ec-path`,
-`ec-found-after-tries` and, under
+Wakes are taken from macOS power notifications. For 2 s after a wake, an
+Fn-lock change is put back quietly (no Globe key).
+
+`charge-start-pct` / `charge-stop-pct` show the charge thresholds the EC holds
+(set by macOS through SSDT-CHLS, or by Huawei PC Manager).
+
+### Optional charge control
+
+`hwsmc chargelimit 50..100` makes the kext own the charge limit; `hwsmc
+chargelimit off` hands it back to macOS. It is **off by default** and then the
+kext never writes the thresholds. While it is on:
+
+- the kext re-applies its limit every 5 s if anything else changed it (the
+  CHLS path writes at every boot), so **macOS's charge limit setting is ignored**
+- start = stop - 5; 100 means 95/100 (Huawei fixed-full mode)
+- it never writes 0/0, which would switch the EC to Huawei's smart mode (40/70)
+- the helper remembers the setting and sends it again at each login
+
+`charge-control` shows the active limit (0 = off), `charge-reapplied` how often
+it had to be put back.
+
+`hwsmc status` shows `ec-direct`, `ec-path`, `wake-notifier` and, under
 `acpi-calls`, the counts and last result for `ECread` / `ECwrite`.
 
 ## Requirements
 
 - macOS 26 (build 25G241), SMBIOS `MacBookPro16,2`, OpenCore
-- `SSDT-HWSMC.aml` is optional since 0.2.3 (diagnostics only)
+- No SSDT needed (since 0.2.5)
 
 ## Disclaimer
 
