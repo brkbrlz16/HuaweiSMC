@@ -35,6 +35,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>      /* registerPrioritySleepWakeInterest */
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <IOKit/hid/IOHIDEventService.h>
 #include <libkern/c++/OSArray.h>
@@ -179,9 +180,9 @@ public:
 
     void sharedTick();                /* called from the power-button timer */
 
-    virtual UInt32 getPrimaryUsagePage() { return 0x01; }
-    virtual UInt32 getPrimaryUsage()     { return 0x06; }
-    virtual UInt32 getReportInterval()   { return 8000; }
+    UInt32 getPrimaryUsagePage() override { return 0x01; }
+    UInt32 getPrimaryUsage()     override { return 0x06; }
+    UInt32 getReportInterval()   override { return 8000; }
 };
 
 #undef super
@@ -773,9 +774,9 @@ public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
 
-    virtual UInt32 getPrimaryUsagePage() { return 0x0C; }
-    virtual UInt32 getPrimaryUsage()     { return 0x01; }
-    virtual UInt32 getReportInterval()   { return 18000; }
+    UInt32 getPrimaryUsagePage() override { return 0x0C; }
+    UInt32 getPrimaryUsage()     override { return 0x01; }
+    UInt32 getReportInterval()   override { return 18000; }
 };
 
 #undef super
