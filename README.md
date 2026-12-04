@@ -4,7 +4,7 @@ Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 
 
 It replaces **PWRBNotify**: the power-button code is included unchanged.
 
-## What 0.3 does
+## What 0.3.1 does
 
 | Feature | Where |
 |---|---|
@@ -123,6 +123,14 @@ Fn-lock change is put back quietly (no Globe key).
 
 `charge-start-pct` / `charge-stop-pct` show the charge thresholds the EC holds
 (set by macOS through SSDT-CHLS, or by Huawei PC Manager).
+
+### CHLS probe (0.3.1, diagnostics)
+
+Every 5 s the kext calls `\_SB.BATT.CGBT` (from SSDT-CHLS) and compares its
+start/stop answer with the EC bytes. `chls-probe` shows both, `chls-ok` /
+`chls-mismatch` / `chls-bad` count the results. If CGBT starts failing or
+disagreeing after a wake, SSDT-CHLS has the same after-wake problem
+SSDT-HWSMC had. Read only.
 
 ### Optional charge control
 

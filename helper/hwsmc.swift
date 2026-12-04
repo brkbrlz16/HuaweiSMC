@@ -311,7 +311,8 @@ func status() {
                 "events-slowcharger", "controls-applied",
                 "wakes", "seconds-since-wake", "ec-direct", "ec-path", "ec-found-after-tries", "wake-notifier", "probe-raw-04", "mic-led-ec",
                 "charge-start-pct", "charge-stop-pct", "charge-control", "charge-reapplied",
-                "smc-keys", "smc-handler", "smc-submitted", "smc-submit-ret", "acpi-calls"]
+                "smc-keys", "smc-handler", "smc-submitted", "smc-submit-ret",
+                "chls-probe", "chls-match", "chls-ok", "chls-mismatch", "chls-bad", "acpi-calls"]
     for k in keys {
         if let v = getProp(svc, k) { print("\(k): \(v)") }
     }
