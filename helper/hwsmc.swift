@@ -5,7 +5,6 @@
 //   hwsmc status            show what the kext reports
 //   hwsmc kbdtimeout N      backlight timeout: 0 (never), 5, 10, 15, 30, 60, 300 s
 //   hwsmc micled 0|1        mic LED off / on
-//   hwsmc kbdfw 0|1|2       TEST: set backlight via Huawei's own firmware method (SLIV)
 //   hwsmc mic               toggle mic mute (same as Fn+F7)
 //   hwsmc airplane          toggle airplane mode (same as Fn+F9)
 //
@@ -304,8 +303,7 @@ func status() {
                 "mic-led", "charger-watts", "fan-left-rpm", "fan-right-rpm", "temperatures-c",
                 "events-total", "event-last", "events-micmute", "events-airplane", "events-huaweikey",
                 "events-slowcharger", "controls-applied",
-                "wakes", "seconds-since-wake", "probe-ping", "probe-ping-int", "probe-ping-evalint", "kbdfw-requested", "kbdfw-stat", "probe-ec-ready", "probe-raw-04",
-                "probe-raw-0f", "probe-raw-e9", "probe-battery-mv", "acpi-calls"]
+                "wakes", "seconds-since-wake", "ec-direct", "probe-raw-04", "mic-led-ec", "ssdt-probe-ping", "acpi-calls"]
     for k in keys {
         if let v = getProp(svc, k) { print("\(k): \(v)") }
     }
@@ -317,7 +315,6 @@ func usage() -> Never {
     usage: hwsmc status
            hwsmc kbdtimeout 0|5|10|15|30|60|300
            hwsmc micled 0|1
-           hwsmc kbdfw 0|1|2   (test: Huawei firmware backlight method)
            hwsmc mic
            hwsmc airplane
            hwsmc daemon
@@ -338,9 +335,6 @@ case "kbdtimeout":
 case "micled":
     guard args.count == 3, let v = Int(args[2]), (0...1).contains(v) else { usage() }
     exit(setProp("HWSMC-MicLED", v) ? 0 : 1)
-case "kbdfw":
-    guard args.count == 3, let v = Int(args[2]), (0...2).contains(v) else { usage() }
-    exit(setProp("HWSMC-KbdFW", v) ? 0 : 1)
 case "mic":
     toggleMic()
 case "airplane":

@@ -44,11 +44,24 @@
 #include <libkern/libkern.h>
 #include <kern/clock.h>
 
+#ifndef kIOACPIAddressSpaceIDEmbeddedController
+#define kIOACPIAddressSpaceIDEmbeddedController 3
+#endif
+
+/* EC register map (from the DSDT, confirmed on the Linux live USB) */
+#define EC_FNLOCK   0x04   /* bit 1 = FNLE (Fn-lock + LED) */
+#define EC_ACPW     0x0F   /* charger watts */
+#define EC_KBLD     0x60   /* 16-bit backlight timeout (s), 0 = never */
+#define EC_MUTX     0xAE   /* mic mute LED */
+#define EC_LFSV     0xCB   /* 16-bit left fan rpm */
+#define EC_RFSV     0xCD   /* 16-bit right fan rpm */
+#define EC_KBBL     0xE9   /* backlight level 0/1/2 (status only) */
+
 #ifndef kIOACPIMessageDeviceNotification
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.2.2"
+#define HWSMC_VERSION "0.2.3"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -109,6 +122,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     OSDeclareDefaultStructors(HuaweiSMCWMI)
 
     IOACPIPlatformDevice *dev = nullptr;
+    IOACPIPlatformDevice *ec  = nullptr;      /* 0.2.3: EC0 (PNP0C09), read directly */
     GlobeMode mode = kGlobeFnTap;
     bool diagnostics = true;
     bool fnSync = true;
@@ -140,7 +154,12 @@ class HuaweiSMCWMI : public IOHIDEventService {
 
     bool callInt(const char *name, uint32_t *out, int32_t arg = -1);
     unsigned callPkg(const char *name, uint32_t *vals, unsigned max);
-    void kbdFirmwareTest(uint32_t level);
+    bool ecRead(uint8_t off, uint8_t *v);
+    bool ecWrite(uint8_t off, uint8_t v);
+    bool ecRead16(uint8_t off, uint32_t *v);
+    bool fnGet(uint32_t *state);
+    bool fnSet(uint32_t state);
+    bool findEC();
     void callVoid(const char *name, uint32_t arg);
     void sendGlobe();
     void publishIdentity();
@@ -242,6 +261,76 @@ unsigned HuaweiSMCWMI::callPkg(const char *name, uint32_t *vals, unsigned max)
     if (res) res->release();
     record(name, -1, r, n ? vals[0] : 0);
     return n;
+}
+
+/* ---------------- 0.2.3: direct EC access ----------------
+ * After a wake, every value returned by our SSDT methods went bad (plain
+ * integers came back 0, later even Packages), while the firmware's own
+ * methods kept working. So the kext no longer depends on the SSDT: it reads
+ * and writes EC registers through macOS's own EC driver (readAddressSpace /
+ * writeAddressSpace on the EC device), the same path ACPI uses. */
+bool HuaweiSMCWMI::findEC()
+{
+    OSDictionary *m = IOService::nameMatching("PNP0C09");
+    if (!m) return false;
+    OSIterator *it = IOService::getMatchingServices(m);
+    m->release();
+    if (!it) return false;
+    OSObject *o;
+    while ((o = it->getNextObject())) {
+        IOACPIPlatformDevice *d = OSDynamicCast(IOACPIPlatformDevice, o);
+        if (d) { ec = d; ec->retain(); break; }
+    }
+    it->release();
+    return ec != nullptr;
+}
+
+bool HuaweiSMCWMI::ecRead(uint8_t off, uint8_t *v)
+{
+    if (!ec) return false;
+    UInt64 val = 0;
+    IOACPIAddress a;
+    a.addr64 = off;
+    IOReturn r = ec->readAddressSpace(&val, kIOACPIAddressSpaceIDEmbeddedController, a, 8, 0, 0);
+    record("ECread", -1, r, (uint32_t)(val & 0xFF));
+    if (r != kIOReturnSuccess) return false;
+    *v = (uint8_t)(val & 0xFF);
+    return true;
+}
+
+bool HuaweiSMCWMI::ecWrite(uint8_t off, uint8_t v)
+{
+    if (!ec) return false;
+    IOACPIAddress a;
+    a.addr64 = off;
+    IOReturn r = ec->writeAddressSpace((UInt64)v, kIOACPIAddressSpaceIDEmbeddedController, a, 8, 0, 0);
+    record("ECwrite", -1, r, v);
+    return r == kIOReturnSuccess;
+}
+
+bool HuaweiSMCWMI::ecRead16(uint8_t off, uint32_t *v)
+{
+    uint8_t lo, hi;
+    if (!ecRead(off, &lo) || !ecRead(off + 1, &hi)) return false;
+    *v = (uint32_t)lo | ((uint32_t)hi << 8);
+    return true;
+}
+
+bool HuaweiSMCWMI::fnGet(uint32_t *state)
+{
+    uint8_t b;
+    if (!ecRead(EC_FNLOCK, &b)) return false;
+    *state = (b >> 1) & 1;
+    return true;
+}
+
+bool HuaweiSMCWMI::fnSet(uint32_t state)
+{
+    uint8_t b;
+    if (!ecRead(EC_FNLOCK, &b)) return false;           /* keep the other bits */
+    uint8_t nb = state ? (uint8_t)(b | 0x02) : (uint8_t)(b & ~0x02);
+    if (nb == b) return true;
+    return ecWrite(EC_FNLOCK, nb);
 }
 
 void HuaweiSMCWMI::record(const char *name, int32_t arg, IOReturn r, uint32_t v)
@@ -350,50 +439,34 @@ void HuaweiSMCWMI::publishCounters()
 
 void HuaweiSMCWMI::publishDiagnostics()
 {
-    uint32_t st[12];
-    if (callPkg("HSTA", st, 12) == 12) {
-        setProperty("probe-ping",            (unsigned long long)st[0], 32);   /* expect 23130 */
-        setProperty("probe-ec-ready",        (unsigned long long)st[1], 32);   /* expect 17 */
-        setProperty("fnlock-state",          (unsigned long long)st[2], 32);
-        setProperty("charger-watts",         (unsigned long long)st[3], 32);
-        setProperty("fan-left-rpm",          (unsigned long long)st[4], 32);
-        setProperty("fan-right-rpm",         (unsigned long long)st[5], 32);
-        setProperty("kbd-backlight-level",   (unsigned long long)st[6], 32);
-        setProperty("kbd-backlight-timeout", (unsigned long long)st[7], 32);
-        setProperty("probe-raw-04",          (unsigned long long)st[8], 32);
-        setProperty("probe-raw-0f",          (unsigned long long)st[9], 32);
-        setProperty("probe-raw-e9",          (unsigned long long)st[10], 32);
-        setProperty("probe-battery-mv",      (unsigned long long)st[11], 32);
-    }
+    uint8_t b;
+    uint32_t w;
+    if (ecRead(EC_FNLOCK, &b)) { setProperty("fnlock-state", (unsigned long long)((b >> 1) & 1), 32);
+                                 setProperty("probe-raw-04", (unsigned long long)b, 32); }
+    if (ecRead(EC_ACPW, &b))   setProperty("charger-watts", (unsigned long long)b, 32);
+    if (ecRead16(EC_LFSV, &w)) setProperty("fan-left-rpm",  (unsigned long long)w, 32);
+    if (ecRead16(EC_RFSV, &w)) setProperty("fan-right-rpm", (unsigned long long)w, 32);
+    if (ecRead(EC_KBBL, &b))   setProperty("kbd-backlight-level", (unsigned long long)b, 32);
+    if (ecRead16(EC_KBLD, &w)) setProperty("kbd-backlight-timeout", (unsigned long long)w, 32);
+    if (ecRead(EC_MUTX, &b))   setProperty("mic-led-ec", (unsigned long long)b, 32);
 
-    /* Keep watching the integer-return problem (should read 0 after a wake) */
-    uint32_t v;
-    if (callInt("HPNG", &v)) setProperty("probe-ping-int", (unsigned long long)v, 32);
-    {
-        UInt32 iv = 0;
-        IOReturn ir = dev->evaluateInteger("HPNG", &iv);
-        record("HPNGi", -1, ir, iv);
-        setProperty("probe-ping-evalint", (unsigned long long)iv, 32);
-    }
-
-    OSObject *res = nullptr;
-    if (dev && dev->evaluateObject("HSEN", &res) == kIOReturnSuccess && res) {
-        OSArray *a = OSDynamicCast(OSArray, res);
-        static const char *names[9] = { "cpu", "typec1", "tcnc", "tcgn", "tcvn",
-                                        "ddr", "typec2", "mainboard", "battery" };
-        if (a) {
-            OSDictionary *t = OSDictionary::withCapacity(9);
-            for (unsigned i = 0; t && i < 9 && i < a->getCount(); i++) {
-                OSNumber *n = OSDynamicCast(OSNumber, a->getObject(i));
-                if (n) {
-                    OSNumber *c = OSNumber::withNumber(n->unsigned32BitValue(), 32);
-                    if (c) { t->setObject(names[i], c); c->release(); }
-                }
-            }
-            if (t) { setProperty("temperatures-c", t); t->release(); }
+    static const struct { const char *name; uint8_t off; } temps[9] = {
+        { "cpu", 0x10 }, { "typec1", 0x12 }, { "tcnc", 0x13 }, { "tcgn", 0x15 }, { "tcvn", 0x16 },
+        { "ddr", 0x17 }, { "typec2", 0x18 }, { "mainboard", 0x19 }, { "battery", 0xAA } };
+    OSDictionary *t = OSDictionary::withCapacity(9);
+    for (unsigned i = 0; t && i < 9; i++) {
+        if (ecRead(temps[i].off, &b)) {
+            OSNumber *c = OSNumber::withNumber((unsigned long long)b, 32);
+            if (c) { t->setObject(temps[i].name, c); c->release(); }
         }
     }
-    if (res) res->release();
+    if (t) { setProperty("temperatures-c", t); t->release(); }
+
+    /* Evidence only: the SSDT path, if SSDT-HWSMC is still installed */
+    if (ssdt) {
+        uint32_t v;
+        if (callInt("HPNG", &v)) setProperty("ssdt-probe-ping", (unsigned long long)v, 32);   /* 23130 = fine */
+    }
     publishCallStats();
 }
 
@@ -489,14 +562,14 @@ void HuaweiSMCWMI::sharedTick()
             int32_t want = fk ? 0 : 1;
             if (want != fnDesired) {
                 fnDesired = want;
-                callVoid("HFNS", (uint32_t)fnDesired);   /* write now, so FnTap won't see a "tap" */
+                fnSet((uint32_t)fnDesired);               /* write now, so FnTap won't see a "tap" */
                 cntSyncApply++;
             }
             changed = true;
         }
         /* Without FnTap nobody reads the bit, so re-apply once after sleep. */
         if (resumed && mode != kGlobeFnTap && fnDesired >= 0) {
-            callVoid("HFNS", (uint32_t)fnDesired);
+            fnSet((uint32_t)fnDesired);
             cntFnResync++;
             changed = true;
         }
@@ -505,12 +578,12 @@ void HuaweiSMCWMI::sharedTick()
     /* 2. Fn tap = Globe: watch the Fn-lock bit and put it back. */
     if (mode == kGlobeFnTap) {
         uint32_t fn = 0xFF;
-        if (callPkg("HFNP", &fn, 1) == 1 && fn <= 1) {
+        if (fnGet(&fn)) {
             if (fnDesired < 0) {
                 fnDesired = (int32_t)fn;              /* adopt the boot state */
                 changed = true;
             } else if ((int32_t)fn != fnDesired) {
-                callVoid("HFNS", (uint32_t)fnDesired);
+                fnSet((uint32_t)fnDesired);
                 if (resumed) {
                     cntFnResync++;                    /* EC changed it over sleep: no Globe */
                 } else {
@@ -532,7 +605,7 @@ void HuaweiSMCWMI::sharedTick()
 IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
 {
     OSDictionary *d = OSDynamicCast(OSDictionary, properties);
-    if (d && ready && controls && ssdt) {
+    if (d && ready && controls && ec) {
         bool handled = false;
         IOReturn ret = kIOReturnSuccess;
         OSObject *o;
@@ -543,19 +616,15 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
             OSBoolean *b = OSDynamicCast(OSBoolean, o);
             if (n || b) {
                 uint32_t on = n ? (n->unsigned32BitValue() ? 1 : 0) : (b->isTrue() ? 1 : 0);
-                callVoid("HMUS", on);
+                ecWrite(EC_MUTX, (uint8_t)on);
                 setProperty("mic-led", (unsigned long long)on, 32);
                 cntCtl++;
             } else ret = kIOReturnBadArgument;
         }
-        if ((o = d->getObject("HWSMC-KbdFW"))) {
-            /* Test: Huawei's own WMI path (WME1 -> SLIV), same register. */
+        if (d->getObject("HWSMC-KbdFW")) {
+            /* SLIV test done in 0.2.2: firmware accepted (stat 0), nothing changed. */
             handled = true;
-            OSNumber *n = OSDynamicCast(OSNumber, o);
-            if (n && n->unsigned32BitValue() <= 2) {
-                kbdFirmwareTest(n->unsigned32BitValue());
-                cntCtl++;
-            } else ret = kIOReturnBadArgument;
+            ret = kIOReturnUnsupported;
         }
         if (d->getObject("HWSMC-KbdLevel")) {
             /* The EC ignores level writes (tested in 0.2): status only. */
@@ -568,7 +637,8 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
             uint32_t v = n ? n->unsigned32BitValue() : 0xFFFFFFFF;
             /* only the values PC Manager itself uses */
             if (v == 0 || v == 5 || v == 10 || v == 15 || v == 30 || v == 60 || v == 300) {
-                callVoid("HKTS", v);
+                ecWrite(EC_KBLD, (uint8_t)(v & 0xFF));
+                ecWrite(EC_KBLD + 1, (uint8_t)(v >> 8));
                 cntCtl++;
             } else ret = kIOReturnBadArgument;
         }
@@ -579,37 +649,6 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
         }
     }
     return super::setProperties(properties);
-}
-
-/* WME1(instance 0, method 0, Buffer { MFID 2, SFID 7, KBLV }) -> SLIV.
- * SLIV rejects KBLV > 4 and writes KBBL = KBLV / 2, so level 0/1/2 -> 0/2/4. */
-void HuaweiSMCWMI::kbdFirmwareTest(uint32_t level)
-{
-    uint8_t buf[8] = { 0x02, 0x07, (uint8_t)(level * 2), 0, 0, 0, 0, 0 };
-    OSNumber *a0 = OSNumber::withNumber(0ULL, 32);
-    OSNumber *a1 = OSNumber::withNumber(0ULL, 32);
-    OSData   *a2 = OSData::withBytes(buf, sizeof(buf));
-    uint32_t stat = 0xFFFFFFFF;
-    IOReturn r = kIOReturnNoMemory;
-    if (a0 && a1 && a2) {
-        OSObject *params[3] = { a0, a1, a2 };
-        OSObject *res = nullptr;
-        r = dev->evaluateObject("WME1", &res, params, 3);
-        OSArray *pkg = OSDynamicCast(OSArray, res);
-        if (pkg && pkg->getCount() >= 2) {
-            OSData *out = OSDynamicCast(OSData, pkg->getObject(1));
-            if (out && out->getLength() >= 1)
-                stat = ((const uint8_t *)out->getBytesNoCopy())[0];
-        }
-        if (res) res->release();
-    }
-    if (a0) a0->release();
-    if (a1) a1->release();
-    if (a2) a2->release();
-    record("WME1-SLIV", -1, r, stat);
-    setProperty("kbdfw-requested", (unsigned long long)level, 32);
-    setProperty("kbdfw-stat", (unsigned long long)stat, 32);     /* 0 = firmware accepted */
-    IOLog("HuaweiSMC: SLIV test level %u -> ret 0x%x stat %u\n", level, r, stat);
 }
 
 bool HuaweiSMCWMI::boolProp(const char *key, bool def)
@@ -638,16 +677,17 @@ bool HuaweiSMCWMI::start(IOService *provider)
     events      = boolProp("Events", true);
 
     /* SSDT present? */
-    uint32_t probeVals[12];
-    ssdt = callPkg("HSTA", probeVals, 12) == 12;
+    uint32_t probeVal;
+    ssdt = callInt("HPNG", &probeVal);          /* optional since 0.2.3 (evidence only) */
     setProperty("ssdt-hwsmc", ssdt);
-    if (!ssdt) IOLog("HuaweiSMC: SSDT-HWSMC methods not found, Fn and diagnostics disabled\n");
 
-    if (!ssdt) {                       /* without the SSDT only HuaweiKey mode can work */
-        if (mode == kGlobeFnTap) mode = kGlobeOff;
-        diagnostics = false;
-        fnSync = false;
-    }
+    bool ecFound = findEC();
+    uint8_t tb;
+    bool ecWorks = ecFound && ecRead(EC_ACPW, &tb);
+    setProperty("ec-direct", ecWorks);
+    /* If the EC isn't answering yet, features stay on: every EC access just
+     * fails harmlessly until it does (see acpi-calls ECread/ECwrite). */
+    if (!ecWorks) IOLog("HuaweiSMC: EC not reachable at start (found=%d)\n", ecFound);
     setProperty("event-message-type", (unsigned long long)kHWSMCMessageEvent, 32);
     setProperty("globe-mode", mode == kGlobeOff ? "Off" : mode == kGlobeHuaweiKey ? "HuaweiKey" : "FnTap");
 
@@ -656,7 +696,7 @@ bool HuaweiSMCWMI::start(IOService *provider)
     publishIdentity();
 
     publishCounters();
-    if (ssdt) publishDiagnostics();
+    if (diagnostics) publishDiagnostics();
     ready = true;
     gWMI = this;
     IOLog("HuaweiSMC %s: WMI service started (globe=%d)\n", HWSMC_VERSION, mode);
@@ -673,6 +713,7 @@ void HuaweiSMCWMI::stop(IOService *provider)
 
 void HuaweiSMCWMI::free()
 {
+    if (ec) { ec->release(); ec = nullptr; }
     if (statLock) { IOLockFree(statLock); statLock = nullptr; }
     super::free();
 }

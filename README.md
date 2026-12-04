@@ -1,17 +1,17 @@
 # HuaweiSMC
 
-Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 0.2.2 is an early step towards fans, temperatures and charger watts as SMC keys, a native keyboard backlight and Huawei hotkeys on macOS.
+Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 0.2.3 is an early step towards fans, temperatures and charger watts as SMC keys, a native keyboard backlight and Huawei hotkeys on macOS.
 
 It replaces **PWRBNotify**: the power-button code is included unchanged.
 
-## What 0.2.2 does
+## What 0.2.3 does
 
 | Feature | Where |
 |---|---|
 | Power button (short press = sleep, hold = shutdown dialog) | kext, same as PWRBNotify 1.0 |
 | Globe key: tap **Fn** on its own (default) or **Fn+F10** | kext |
 | Fn-lock follows *Use F1, F2, etc. keys as standard function keys* | kext |
-| Keyboard backlight timeout and mic LED settable from Terminal (the level is status-only: the EC ignores writes) | kext + `hwsmc` tool |
+| Keyboard backlight timeout and mic LED settable from Terminal (the level is status-only: the EC ignores writes, also through Huawei's own `SLIV`) | kext + `hwsmc` tool |
 | Mic mute on **Fn+F7**, mic LED follows the mute state | `hwsmc` helper |
 | Airplane mode on **Fn+F9** (Wi-Fi + Bluetooth off, restored after) | `hwsmc` helper |
 | Slow-charger notification (event 0x296) | `hwsmc` helper |
@@ -81,24 +81,25 @@ log show --last 10m --predicate 'eventMessage CONTAINS "HuaweiSMC"'
 
 In the `HuaweiSMCWMI` output, look for `ssdt-hwsmc = Yes`, `globe-mode`, `fan-left-rpm`, `charger-watts`, `temperatures-c`, `kbd-backlight-timeout` and the `events-*` counters.
 
-## Checking EC access (0.2 diagnostics)
+## How the kext talks to the EC (0.2.3)
 
-`hwsmc status` (or `ioreg -r -c HuaweiSMCWMI -l -w0`) also shows:
+The kext reads and writes EC registers directly through macOS's own EC driver
+(`readAddressSpace` / `writeAddressSpace` on the `PNP0C09` device). Earlier
+versions went through helper methods in `SSDT-HWSMC`, but after a wake every
+value returned by those methods went bad, while the firmware's own methods kept
+working.
 
-| Property | Expected | Meaning if not |
-|---|---|---|
-| `probe-ping` | 23130 | SSDT methods can't be called |
-| `probe-ping-int`, `probe-ping-evalint` | 23130 | the same value returned as a plain integer; both read 0 after a wake on 0.2.1, which is why 0.2.2 reads everything through Packages (`HSTA`, `HFNP`) |
-| `probe-ec-ready` | 17 | firmware thinks the EC is not ready |
-| `probe-raw-0f` | charger watts | our own EC region returns nothing |
-| `probe-battery-mv` | ~12000 | the firmware's battery method fails too |
-| `acpi-calls` | `fail=0` | return code and age of the last good read per method |
-| `wakes`, `seconds-since-wake` | | counted from gaps in the 100 ms tick |
+`SSDT-HWSMC.aml` is now **optional**. If it is installed, the kext calls one of
+its methods every 5 s only as evidence (`ssdt-probe-ping`: 23130 = fine, 0 =
+the SSDT problem is back after a wake).
+
+`hwsmc status` shows `ec-direct` (EC reachable at start) and, under
+`acpi-calls`, the counts and last result for `ECread` / `ECwrite`.
 
 ## Requirements
 
 - macOS 26 (build 25G241), SMBIOS `MacBookPro16,2`, OpenCore
-- `SSDT-HWSMC.aml` (without it, only the power button and `HuaweiKey` mode work)
+- `SSDT-HWSMC.aml` is optional since 0.2.3 (diagnostics only)
 
 ## Disclaimer
 
