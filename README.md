@@ -1,10 +1,10 @@
 # HuaweiSMC
 
-Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 0.2.3 is an early step towards fans, temperatures and charger watts as SMC keys, a native keyboard backlight and Huawei hotkeys on macOS.
+Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 0.2.4 is an early step towards fans, temperatures and charger watts as SMC keys, a native keyboard backlight and Huawei hotkeys on macOS.
 
 It replaces **PWRBNotify**: the power-button code is included unchanged.
 
-## What 0.2.3 does
+## What 0.2.4 does
 
 | Feature | Where |
 |---|---|
@@ -93,7 +93,10 @@ working.
 its methods every 5 s only as evidence (`ssdt-probe-ping`: 23130 = fine, 0 =
 the SSDT problem is back after a wake).
 
-`hwsmc status` shows `ec-direct` (EC reachable at start) and, under
+EC0 sits under `PCI0/LPC0` and is registered after the kext starts, so the
+kext keeps looking for it once a second (0.2.4); until then the Fn tap uses the
+SSDT path if it is installed. `hwsmc status` shows `ec-direct`, `ec-path`,
+`ec-found-after-tries` and, under
 `acpi-calls`, the counts and last result for `ECread` / `ECwrite`.
 
 ## Requirements

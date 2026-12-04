@@ -61,7 +61,7 @@
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.2.3"
+#define HWSMC_VERSION "0.2.4"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -123,6 +123,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
 
     IOACPIPlatformDevice *dev = nullptr;
     IOACPIPlatformDevice *ec  = nullptr;      /* 0.2.3: EC0 (PNP0C09), read directly */
+    uint32_t ecFindTries = 0;                 /* 0.2.4: EC0 registers after us; keep looking */
     GlobeMode mode = kGlobeFnTap;
     bool diagnostics = true;
     bool fnSync = true;
@@ -282,6 +283,15 @@ bool HuaweiSMCWMI::findEC()
         if (d) { ec = d; ec->retain(); break; }
     }
     it->release();
+    if (ec) {
+        char path[256];
+        int len = sizeof(path);
+        if (ec->getPath(path, &len, gIOServicePlane)) setProperty("ec-path", path);
+        setProperty("ec-found-after-tries", (unsigned long long)ecFindTries, 32);
+        uint8_t tb;
+        setProperty("ec-direct", ecRead(EC_ACPW, &tb));
+        IOLog("HuaweiSMC: EC found after %u tries\n", ecFindTries);
+    }
     return ec != nullptr;
 }
 
@@ -318,6 +328,11 @@ bool HuaweiSMCWMI::ecRead16(uint8_t off, uint32_t *v)
 
 bool HuaweiSMCWMI::fnGet(uint32_t *state)
 {
+    if (!ec && ssdt) {                                  /* until EC0 shows up */
+        uint32_t fn = 0xFF;
+        if (callPkg("HFNP", &fn, 1) == 1 && fn <= 1) { *state = fn; return true; }
+        return false;
+    }
     uint8_t b;
     if (!ecRead(EC_FNLOCK, &b)) return false;
     *state = (b >> 1) & 1;
@@ -326,6 +341,7 @@ bool HuaweiSMCWMI::fnGet(uint32_t *state)
 
 bool HuaweiSMCWMI::fnSet(uint32_t state)
 {
+    if (!ec && ssdt) { callVoid("HFNS", state); return true; }   /* until EC0 shows up */
     uint8_t b;
     if (!ecRead(EC_FNLOCK, &b)) return false;           /* keep the other bits */
     uint8_t nb = state ? (uint8_t)(b | 0x02) : (uint8_t)(b & ~0x02);
@@ -542,6 +558,11 @@ void HuaweiSMCWMI::sharedTick()
 {
     if (!ready) return;
     tickCount++;
+
+    if (!ec && (tickCount % 10) == 0 && ecFindTries < 600) {   /* every 1 s for up to 10 min */
+        ecFindTries++;
+        if (findEC() && diagnostics) publishDiagnostics();
+    }
     uint64_t now = nowNs();
     uint64_t wall = wallNs();
     bool resumed = lastTickNs && wall > lastTickNs && (wall - lastTickNs) > 1500000000ULL; /* gap > 1.5 s: we slept */
@@ -681,13 +702,9 @@ bool HuaweiSMCWMI::start(IOService *provider)
     ssdt = callInt("HPNG", &probeVal);          /* optional since 0.2.3 (evidence only) */
     setProperty("ssdt-hwsmc", ssdt);
 
-    bool ecFound = findEC();
-    uint8_t tb;
-    bool ecWorks = ecFound && ecRead(EC_ACPW, &tb);
-    setProperty("ec-direct", ecWorks);
-    /* If the EC isn't answering yet, features stay on: every EC access just
-     * fails harmlessly until it does (see acpi-calls ECread/ECwrite). */
-    if (!ecWorks) IOLog("HuaweiSMC: EC not reachable at start (found=%d)\n", ecFound);
+    /* EC0 sits under PCI0/LPC0 and is usually registered after us, so it is
+     * looked up again on the tick until found (0.2.4). */
+    if (!findEC()) setProperty("ec-direct", false);
     setProperty("event-message-type", (unsigned long long)kHWSMCMessageEvent, 32);
     setProperty("globe-mode", mode == kGlobeOff ? "Off" : mode == kGlobeHuaweiKey ? "HuaweiKey" : "FnTap");
 

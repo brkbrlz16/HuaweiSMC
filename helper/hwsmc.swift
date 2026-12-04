@@ -303,7 +303,7 @@ func status() {
                 "mic-led", "charger-watts", "fan-left-rpm", "fan-right-rpm", "temperatures-c",
                 "events-total", "event-last", "events-micmute", "events-airplane", "events-huaweikey",
                 "events-slowcharger", "controls-applied",
-                "wakes", "seconds-since-wake", "ec-direct", "probe-raw-04", "mic-led-ec", "ssdt-probe-ping", "acpi-calls"]
+                "wakes", "seconds-since-wake", "ec-direct", "ec-path", "ec-found-after-tries", "probe-raw-04", "mic-led-ec", "ssdt-probe-ping", "acpi-calls"]
     for k in keys {
         if let v = getProp(svc, k) { print("\(k): \(v)") }
     }
