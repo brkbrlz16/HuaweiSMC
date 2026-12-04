@@ -1,0 +1,42 @@
+name: Build HuaweiSMC
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch MacKernelSDK
+        run: git clone --depth 1 https://github.com/acidanthera/MacKernelSDK
+
+      - name: Build kext
+        run: make
+
+      - name: Verify
+        run: |
+          plutil -lint build/HuaweiSMC.kext/Contents/Info.plist
+          file build/HuaweiSMC.kext/Contents/MacOS/HuaweiSMC
+          nm -g build/HuaweiSMC.kext/Contents/MacOS/HuaweiSMC | grep -E "kmod_info|_start|_stop" || true
+          ls -R build
+
+      - name: Compile SSDT
+        run: |
+          brew install acpica
+          iasl -p build/SSDT-HWSMC ACPI/SSDT-HWSMC.dsl
+          ls -l build/SSDT-HWSMC.aml
+
+      - name: Zip
+        run: |
+          cd build
+          zip -r HuaweiSMC.zip HuaweiSMC.kext SSDT-HWSMC.aml
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HuaweiSMC
+          path: build/HuaweiSMC.zip
