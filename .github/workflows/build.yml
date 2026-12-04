@@ -11,8 +11,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fetch MacKernelSDK
-        run: git clone --depth 1 https://github.com/acidanthera/MacKernelSDK
+      - name: Fetch SDKs
+        run: |
+          git clone --depth 1 https://github.com/acidanthera/MacKernelSDK
+          git clone --depth 1 https://github.com/acidanthera/Lilu
+          git clone --depth 1 https://github.com/acidanthera/VirtualSMC
 
       - name: Build kext
         run: make
