@@ -1,0 +1,370 @@
+// hwsmc - user-space helper and command-line tool for HuaweiSMC.kext
+//
+//   hwsmc daemon            run as LaunchAgent: mic mute (Fn+F7), airplane (Fn+F9),
+//                           slow-charger warning (event 0x296), mic LED follows mute
+//   hwsmc status            show what the kext reports
+//   hwsmc kbdtimeout N      backlight timeout: 0 (never), 5, 10, 15, 30, 60, 300 s
+//   hwsmc micled 0|1        mic LED off / on
+//   hwsmc chargelimit off|50..100   kext-enforced charge limit (overrides macOS's while on)
+//   hwsmc mic               toggle mic mute (same as Fn+F7)
+//   hwsmc airplane          toggle airplane mode (same as Fn+F9)
+//
+// The daemon does not poll: it waits for kext messages and CoreAudio change events.
+
+import Foundation
+import IOKit
+import CoreAudio
+import CoreWLAN
+
+// MARK: - Event codes (must match the kext)
+
+let EV_MICMUTE: UInt32  = 0x287
+let EV_AIRPLANE: UInt32 = 0x289
+let EV_SLOWCHG: UInt32  = 0x296
+// iokit_vendor_specific_msg(0x101); the kext also publishes it as "event-message-type"
+var eventMessageType: UInt32 = 0xE3FF_8101
+
+let defaults = UserDefaults(suiteName: "com.local.hwsmc") ?? UserDefaults.standard
+
+func hlog(_ s: String) {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    FileHandle.standardError.write("[\(f.string(from: Date()))] \(s)\n".data(using: .utf8)!)
+}
+
+// MARK: - Kext access
+
+func findService() -> io_service_t {
+    return IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("HuaweiSMCWMI"))
+}
+
+func getProp(_ service: io_service_t, _ key: String) -> Any? {
+    return IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?
+        .takeRetainedValue()
+}
+
+@discardableResult
+func setProp(_ key: String, _ value: Int) -> Bool {
+    let svc = findService()
+    guard svc != 0 else { hlog("HuaweiSMC kext not found"); return false }
+    defer { IOObjectRelease(svc) }
+    let r = IORegistryEntrySetCFProperty(svc, key as CFString, NSNumber(value: value))
+    if r != KERN_SUCCESS { hlog("setting \(key)=\(value) failed (0x\(String(UInt32(bitPattern: r), radix: 16)))") }
+    return r == KERN_SUCCESS
+}
+
+// MARK: - Notifications
+
+func notify(_ title: String, _ text: String) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    let esc = { (s: String) in s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") }
+    p.arguments = ["-e", "display notification \"\(esc(text))\" with title \"\(esc(title))\""]
+    try? p.run()
+}
+
+// MARK: - Microphone
+
+func defaultInputDevice() -> AudioObjectID {
+    var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                                          mScope: kAudioObjectPropertyScopeGlobal,
+                                          mElement: kAudioObjectPropertyElementMain)
+    var dev = AudioObjectID(0)
+    var size = UInt32(MemoryLayout<AudioObjectID>.size)
+    AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev)
+    return dev
+}
+
+func inputAddr(_ selector: AudioObjectPropertySelector, _ element: UInt32) -> AudioObjectPropertyAddress {
+    return AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioDevicePropertyScopeInput, mElement: element)
+}
+
+/// Elements (main, 1, 2) that have a settable property on this device.
+func settableElements(_ dev: AudioObjectID, _ selector: AudioObjectPropertySelector) -> [UInt32] {
+    var out: [UInt32] = []
+    for el in [kAudioObjectPropertyElementMain, 1, 2] {
+        var a = inputAddr(selector, el)
+        guard AudioObjectHasProperty(dev, &a) else { continue }
+        var settable: DarwinBoolean = false
+        if AudioObjectIsPropertySettable(dev, &a, &settable) == noErr && settable.boolValue {
+            out.append(el)
+        }
+    }
+    return out
+}
+
+func getMute(_ dev: AudioObjectID, _ el: UInt32) -> Bool? {
+    var a = inputAddr(kAudioDevicePropertyMute, el)
+    var v: UInt32 = 0
+    var size = UInt32(MemoryLayout<UInt32>.size)
+    return AudioObjectGetPropertyData(dev, &a, 0, nil, &size, &v) == noErr ? (v != 0) : nil
+}
+
+func setMute(_ dev: AudioObjectID, _ el: UInt32, _ on: Bool) {
+    var a = inputAddr(kAudioDevicePropertyMute, el)
+    var v: UInt32 = on ? 1 : 0
+    AudioObjectSetPropertyData(dev, &a, 0, nil, UInt32(MemoryLayout<UInt32>.size), &v)
+}
+
+func getVolume(_ dev: AudioObjectID, _ el: UInt32) -> Float32? {
+    var a = inputAddr(kAudioDevicePropertyVolumeScalar, el)
+    var v: Float32 = 0
+    var size = UInt32(MemoryLayout<Float32>.size)
+    return AudioObjectGetPropertyData(dev, &a, 0, nil, &size, &v) == noErr ? v : nil
+}
+
+func setVolume(_ dev: AudioObjectID, _ el: UInt32, _ v: Float32) {
+    var a = inputAddr(kAudioDevicePropertyVolumeScalar, el)
+    var val = v
+    AudioObjectSetPropertyData(dev, &a, 0, nil, UInt32(MemoryLayout<Float32>.size), &val)
+}
+
+/// Is the default input muted? Uses the mute property if the device has one,
+/// otherwise treats input volume 0 as muted.
+func micIsMuted() -> Bool {
+    let dev = defaultInputDevice()
+    guard dev != 0 else { return false }
+    let muteEls = settableElements(dev, kAudioDevicePropertyMute)
+    if let el = muteEls.first, let m = getMute(dev, el) { return m }
+    let volEls = settableElements(dev, kAudioDevicePropertyVolumeScalar)
+    let vols = volEls.compactMap { getVolume(dev, $0) }
+    guard !vols.isEmpty else { return false }
+    return (vols.max() ?? 1) <= 0.0001
+}
+
+func toggleMic() {
+    let dev = defaultInputDevice()
+    guard dev != 0 else { hlog("no default input device"); return }
+    let muteEls = settableElements(dev, kAudioDevicePropertyMute)
+    if !muteEls.isEmpty {
+        let muted = getMute(dev, muteEls[0]) ?? false
+        for el in muteEls { setMute(dev, el, !muted) }
+        hlog("mic \(muted ? "unmuted" : "muted") (mute property)")
+    } else {
+        let volEls = settableElements(dev, kAudioDevicePropertyVolumeScalar)
+        guard !volEls.isEmpty else { hlog("input device has no mute or volume control"); return }
+        let current = volEls.compactMap { getVolume(dev, $0) }.max() ?? 0
+        if current > 0.0001 {
+            defaults.set(Double(current), forKey: "savedInputVolume")
+            for el in volEls { setVolume(dev, el, 0) }
+            hlog("mic muted (volume 0, saved \(current))")
+        } else {
+            let restore = Float32(defaults.object(forKey: "savedInputVolume") as? Double ?? 0.75)
+            for el in volEls { setVolume(dev, el, restore) }
+            hlog("mic unmuted (volume \(restore))")
+        }
+    }
+    updateMicLED()
+}
+
+var lastLED: Int = -1
+func updateMicLED() {
+    let on = micIsMuted() ? 1 : 0
+    if on != lastLED {
+        if setProp("HWSMC-MicLED", on) { lastLED = on }
+    }
+}
+
+/// Watch the default input device (and its mute/volume) so the LED follows
+/// mutes from anywhere (Control Center, apps). Event-driven, no polling.
+var watchedDevices = Set<AudioObjectID>()
+func watchMic() {
+    let dev = defaultInputDevice()
+    if dev != 0 && !watchedDevices.contains(dev) {
+        watchedDevices.insert(dev)
+        for sel in [kAudioDevicePropertyMute, kAudioDevicePropertyVolumeScalar] {
+            for el in [kAudioObjectPropertyElementMain, 1, 2] {
+                var a = inputAddr(sel, el)
+                if AudioObjectHasProperty(dev, &a) {
+                    AudioObjectAddPropertyListenerBlock(dev, &a, DispatchQueue.main) { _, _ in updateMicLED() }
+                }
+            }
+        }
+    }
+    updateMicLED()
+}
+
+func watchDefaultInputChanges() {
+    var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                                       mScope: kAudioObjectPropertyScopeGlobal,
+                                       mElement: kAudioObjectPropertyElementMain)
+    AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &a, DispatchQueue.main) { _, _ in
+        watchMic()
+    }
+}
+
+// MARK: - Airplane mode (Wi-Fi + Bluetooth)
+
+typealias BTGetPower = @convention(c) () -> Int32
+typealias BTSetPower = @convention(c) (Int32) -> Void
+let btHandle = dlopen("/System/Library/Frameworks/IOBluetooth.framework/IOBluetooth", RTLD_LAZY)
+let btGet: BTGetPower? = {
+    guard let h = btHandle, let s = dlsym(h, "IOBluetoothPreferenceGetControllerPowerState") else { return nil }
+    return unsafeBitCast(s, to: BTGetPower.self)
+}()
+let btSet: BTSetPower? = {
+    guard let h = btHandle, let s = dlsym(h, "IOBluetoothPreferenceSetControllerPowerState") else { return nil }
+    return unsafeBitCast(s, to: BTSetPower.self)
+}()
+
+func toggleAirplane() {
+    let wifi = CWWiFiClient.shared().interface()
+    let wifiOn = wifi?.powerOn() ?? false
+    let btOn = (btGet?() ?? 0) != 0
+    let inAirplane = defaults.bool(forKey: "airplane")
+
+    if !inAirplane {
+        defaults.set(wifiOn, forKey: "savedWifi")
+        defaults.set(btOn, forKey: "savedBT")
+        defaults.set(true, forKey: "airplane")
+        do { try wifi?.setPower(false) } catch { hlog("Wi-Fi off failed: \(error)") }
+        btSet?(0)
+        hlog("airplane ON (Wi-Fi was \(wifiOn), Bluetooth was \(btOn))")
+        notify("Airplane mode", "On: Wi-Fi and Bluetooth are off")
+    } else {
+        var w = defaults.bool(forKey: "savedWifi")
+        var b = defaults.bool(forKey: "savedBT")
+        if !w && !b { w = true; b = true }        // nothing was on: turn both on
+        defaults.set(false, forKey: "airplane")
+        if w { do { try wifi?.setPower(true) } catch { hlog("Wi-Fi on failed: \(error)") } }
+        if b { btSet?(1) }
+        hlog("airplane OFF (restored Wi-Fi \(w), Bluetooth \(b))")
+        notify("Airplane mode", "Off")
+    }
+}
+
+// MARK: - Daemon
+
+func handleEvent(_ code: UInt32) {
+    hlog(String(format: "event 0x%x", code))
+    switch code {
+    case EV_MICMUTE:  toggleMic()
+    case EV_AIRPLANE: toggleAirplane()
+    case EV_SLOWCHG:
+        var watts = ""
+        let svc = findService()
+        if svc != 0 {
+            if let w = getProp(svc, "charger-watts") as? NSNumber, w.intValue > 0 { watts = " (\(w.intValue) W)" }
+            IOObjectRelease(svc)
+        }
+        notify("Charger", "This charger may charge slowly or not at all\(watts).")
+    default: break
+    }
+}
+
+var notifyPort: IONotificationPortRef?
+var retainedTimer: DispatchSourceTimer?
+var interestNotification: io_object_t = 0
+
+func attachToKext() -> Bool {
+    let svc = findService()
+    guard svc != 0 else { return false }
+    if let t = getProp(svc, "event-message-type") as? NSNumber { eventMessageType = t.uint32Value }
+
+    notifyPort = IONotificationPortCreate(kIOMainPortDefault)
+    IONotificationPortSetDispatchQueue(notifyPort, DispatchQueue.main)
+    let cb: IOServiceInterestCallback = { _, _, messageType, messageArgument in
+        if messageType == eventMessageType {
+            let code = UInt32(truncatingIfNeeded: UInt(bitPattern: messageArgument))
+            handleEvent(code)
+        }
+    }
+    let r = IOServiceAddInterestNotification(notifyPort, svc, kIOGeneralInterest, cb, nil, &interestNotification)
+    IOObjectRelease(svc)
+    if r != KERN_SUCCESS { hlog("could not listen to the kext (0x\(String(UInt32(bitPattern: r), radix: 16)))"); return false }
+    hlog(String(format: "listening to HuaweiSMC events (message type 0x%08x)", eventMessageType))
+    let limit = defaults.integer(forKey: "chargeLimit")
+    if limit >= 50 && limit <= 100 {
+        setProp("HWSMC-ChargeLimit", limit)
+        hlog("re-applied charge limit \(limit)%")
+    }
+    return true
+}
+
+func runDaemon() -> Never {
+    hlog("hwsmc daemon starting")
+    watchDefaultInputChanges()
+    watchMic()
+    if !attachToKext() {
+        // kext not up yet: retry every 5 s until it is (startup only)
+        hlog("HuaweiSMC kext not found yet, retrying")
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now() + 5, repeating: 5)
+        t.setEventHandler {
+            if attachToKext() { t.cancel(); updateMicLED() }
+        }
+        t.resume()
+        retainedTimer = t
+    }
+    dispatchMain()
+}
+// MARK: - CLI
+
+func status() {
+    let svc = findService()
+    guard svc != 0 else { print("HuaweiSMC kext not found"); exit(1) }
+    defer { IOObjectRelease(svc) }
+    let keys = ["build", "globe-mode", "ssdt-hwsmc", "fkeymode-macos", "fnlock-desired", "fnlock-state",
+                "fnlock-sync-applied", "globe-sent", "kbd-backlight-level", "kbd-backlight-timeout",
+                "mic-led", "charger-watts", "fan-left-rpm", "fan-right-rpm", "temperatures-c",
+                "events-total", "event-last", "events-micmute", "events-airplane", "events-huaweikey",
+                "events-slowcharger", "controls-applied",
+                "wakes", "seconds-since-wake", "ec-direct", "ec-path", "ec-found-after-tries", "wake-notifier", "probe-raw-04", "mic-led-ec",
+                "charge-start-pct", "charge-stop-pct", "charge-control", "charge-reapplied", "acpi-calls"]
+    for k in keys {
+        if let v = getProp(svc, k) { print("\(k): \(v)") }
+    }
+    print("mic muted (macOS): \(micIsMuted())")
+}
+
+func usage() -> Never {
+    print("""
+    usage: hwsmc status
+           hwsmc kbdtimeout 0|5|10|15|30|60|300
+           hwsmc micled 0|1
+           hwsmc chargelimit off|50..100
+           hwsmc mic
+           hwsmc airplane
+           hwsmc daemon
+    """)
+    exit(2)
+}
+
+let args = CommandLine.arguments
+guard args.count >= 2 else { usage() }
+switch args[1] {
+case "daemon":
+    runDaemon()
+case "status":
+    status()
+case "kbdtimeout":
+    guard args.count == 3, let v = Int(args[2]), [0, 5, 10, 15, 30, 60, 300].contains(v) else { usage() }
+    exit(setProp("HWSMC-KbdTimeout", v) ? 0 : 1)
+case "micled":
+    guard args.count == 3, let v = Int(args[2]), (0...1).contains(v) else { usage() }
+    exit(setProp("HWSMC-MicLED", v) ? 0 : 1)
+case "chargelimit":
+    guard args.count == 3 else { usage() }
+    let v: Int
+    if args[2] == "off" { v = 0 }
+    else if let n = Int(args[2]), (50...100).contains(n) { v = n }
+    else { usage() }
+    defaults.set(v, forKey: "chargeLimit")
+    defaults.synchronize()
+    if setProp("HWSMC-ChargeLimit", v) {
+        if v == 0 {
+            print("Charge control off. macOS manages the charge limit again (applies from its next write, at the latest after a reboot).")
+        } else {
+            print("Charge limit \(v == 100 ? "100% (Huawei fixed-full: 95/100)" : "\(v)% (starts charging below \(v - 5)%)").")
+            print("Warning: while this is on, macOS's own charge limit setting is ignored.")
+        }
+        exit(0)
+    }
+    exit(1)
+case "mic":
+    toggleMic()
+case "airplane":
+    toggleAirplane()
+default:
+    usage()
+}
