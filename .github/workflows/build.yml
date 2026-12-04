@@ -24,12 +24,6 @@ jobs:
           nm -g build/HuaweiSMC.kext/Contents/MacOS/HuaweiSMC | grep -E "kmod_info|_start|_stop" || true
           ls -R build
 
-      - name: Compile SSDT
-        run: |
-          brew install acpica
-          iasl -p build/SSDT-HWSMC ACPI/SSDT-HWSMC.dsl
-          ls -l build/SSDT-HWSMC.aml
-
       - name: Build helper
         run: |
           mkdir -p build/helper
@@ -43,7 +37,7 @@ jobs:
       - name: Zip
         run: |
           cd build
-          zip -r HuaweiSMC.zip HuaweiSMC.kext SSDT-HWSMC.aml helper
+          zip -r HuaweiSMC.zip HuaweiSMC.kext helper
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
