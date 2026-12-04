@@ -30,10 +30,20 @@ jobs:
           iasl -p build/SSDT-HWSMC ACPI/SSDT-HWSMC.dsl
           ls -l build/SSDT-HWSMC.aml
 
+      - name: Build helper
+        run: |
+          mkdir -p build/helper
+          swiftc -O -swift-version 5 -target x86_64-apple-macos13 helper/hwsmc.swift \
+            -o build/helper/hwsmc -framework IOKit -framework CoreAudio -framework CoreWLAN
+          codesign -s - -f build/helper/hwsmc
+          cp helper/com.local.hwsmc.plist helper/install-helper.sh helper/uninstall-helper.sh build/helper/
+          chmod +x build/helper/*.sh
+          file build/helper/hwsmc
+
       - name: Zip
         run: |
           cd build
-          zip -r HuaweiSMC.zip HuaweiSMC.kext SSDT-HWSMC.aml
+          zip -r HuaweiSMC.zip HuaweiSMC.kext SSDT-HWSMC.aml helper
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
