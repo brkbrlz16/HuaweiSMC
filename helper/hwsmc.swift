@@ -3,7 +3,6 @@
 //   hwsmc daemon            run as LaunchAgent: mic mute (Fn+F7), airplane (Fn+F9),
 //                           slow-charger warning (event 0x296), mic LED follows mute
 //   hwsmc status            show what the kext reports
-//   hwsmc kbd 0|1|2         keyboard backlight off / low / high
 //   hwsmc kbdtimeout N      backlight timeout: 0 (never), 5, 10, 15, 30, 60, 300 s
 //   hwsmc micled 0|1        mic LED off / on
 //   hwsmc mic               toggle mic mute (same as Fn+F7)
@@ -304,7 +303,7 @@ func status() {
                 "mic-led", "charger-watts", "fan-left-rpm", "fan-right-rpm", "temperatures-c",
                 "events-total", "event-last", "events-micmute", "events-airplane", "events-huaweikey",
                 "events-slowcharger", "controls-applied",
-                "wakes", "seconds-since-wake", "probe-ping", "probe-ec-ready", "probe-raw-04",
+                "wakes", "seconds-since-wake", "probe-ping", "probe-ping-evalint", "probe-ec-ready", "probe-raw-04",
                 "probe-raw-0f", "probe-raw-e9", "probe-battery-mv", "acpi-calls"]
     for k in keys {
         if let v = getProp(svc, k) { print("\(k): \(v)") }
@@ -315,7 +314,6 @@ func status() {
 func usage() -> Never {
     print("""
     usage: hwsmc status
-           hwsmc kbd 0|1|2
            hwsmc kbdtimeout 0|5|10|15|30|60|300
            hwsmc micled 0|1
            hwsmc mic
@@ -332,9 +330,6 @@ case "daemon":
     runDaemon()
 case "status":
     status()
-case "kbd":
-    guard args.count == 3, let v = Int(args[2]), (0...2).contains(v) else { usage() }
-    exit(setProp("HWSMC-KbdLevel", v) ? 0 : 1)
 case "kbdtimeout":
     guard args.count == 3, let v = Int(args[2]), [0, 5, 10, 15, 30, 60, 300].contains(v) else { usage() }
     exit(setProp("HWSMC-KbdTimeout", v) ? 0 : 1)

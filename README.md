@@ -1,17 +1,17 @@
 # HuaweiSMC
 
-Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 0.2 is an early step towards fans, temperatures and charger watts as SMC keys, a native keyboard backlight and Huawei hotkeys on macOS.
+Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 0.2.1 is an early step towards fans, temperatures and charger watts as SMC keys, a native keyboard backlight and Huawei hotkeys on macOS.
 
 It replaces **PWRBNotify**: the power-button code is included unchanged.
 
-## What 0.2 does
+## What 0.2.1 does
 
 | Feature | Where |
 |---|---|
 | Power button (short press = sleep, hold = shutdown dialog) | kext, same as PWRBNotify 1.0 |
 | Globe key: tap **Fn** on its own (default) or **Fn+F10** | kext |
 | Fn-lock follows *Use F1, F2, etc. keys as standard function keys* | kext |
-| Keyboard backlight level and timeout, mic LED settable from Terminal | kext + `hwsmc` tool |
+| Keyboard backlight timeout and mic LED settable from Terminal (the level is status-only: the EC ignores writes) | kext + `hwsmc` tool |
 | Mic mute on **Fn+F7**, mic LED follows the mute state | `hwsmc` helper |
 | Airplane mode on **Fn+F9** (Wi-Fi + Bluetooth off, restored after) | `hwsmc` helper |
 | Slow-charger notification (event 0x296) | `hwsmc` helper |
@@ -50,7 +50,6 @@ Install: `bash helper/install-helper.sh` (copies `hwsmc` to `/usr/local/bin` and
 
 ```
 hwsmc status                 what the kext reports
-hwsmc kbd 0|1|2              keyboard backlight off / low / high
 hwsmc kbdtimeout 0|5|10|15|30|60|300   backlight timeout in seconds (0 = never)
 hwsmc micled 0|1             mic LED
 hwsmc mic                    toggle mic mute (same as Fn+F7)
@@ -89,6 +88,7 @@ In the `HuaweiSMCWMI` output, look for `ssdt-hwsmc = Yes`, `globe-mode`, `fan-le
 | Property | Expected | Meaning if not |
 |---|---|---|
 | `probe-ping` | 23130 | SSDT methods can't be called |
+| `probe-ping-evalint` | 23130 | same method via `evaluateInteger` (returned 0 after wake in 0.2) |
 | `probe-ec-ready` | 17 | firmware thinks the EC is not ready |
 | `probe-raw-0f` | charger watts | our own EC region returns nothing |
 | `probe-battery-mv` | ~12000 | the firmware's battery method fails too |

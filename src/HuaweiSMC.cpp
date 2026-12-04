@@ -20,7 +20,7 @@
  *        every 50 ticks (5 s) if "Diagnostics" is true.
  *      - 0.2 "FnLockSync": the EC Fn-lock follows macOS's
  *        "Use F1, F2, etc. keys as standard function keys" (HIDFKeyMode).
- *      - 0.2 "Controls": user space can set HWSMC-MicLED, HWSMC-KbdLevel and
+ *      - 0.2 "Controls": user space can set HWSMC-MicLED and
  *        HWSMC-KbdTimeout through IORegistryEntrySetCFProperty (hwsmc tool).
  *      - 0.2 "Events": every Huawei event is sent to user-space listeners as
  *        message kHWSMCMessageEvent with the event code as the argument.
@@ -41,12 +41,13 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/libkern.h>
+#include <kern/clock.h>
 
 #ifndef kIOACPIMessageDeviceNotification
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.2"
+#define HWSMC_VERSION "0.2.1"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -87,7 +88,16 @@ static uint64_t nowNs()
 {
     uint64_t t;
     clock_get_uptime(&t);                   /* nanoseconds on x86, as in PWRBNotify */
-    return t;
+    return t;                               /* NOTE: does not advance during sleep */
+}
+
+/* Wall-clock time: keeps running during sleep, so a gap between ticks shows a wake. */
+static uint64_t wallNs()
+{
+    clock_sec_t  sec;
+    clock_nsec_t nsec;
+    clock_get_calendar_nanotime(&sec, &nsec);
+    return (uint64_t)sec * 1000000000ULL + nsec;
 }
 
 /* ===================================================================== */
@@ -174,20 +184,30 @@ IOService *HuaweiSMCWMI::probe(IOService *provider, SInt32 *score)
     return super::probe(provider, score);
 }
 
+/* 0.2.1: evaluateObject + OSNumber instead of evaluateInteger. After a wake,
+ * evaluateInteger returned "success" with 0 even for a method that returns a
+ * constant, while evaluateObject (HSEN) kept working. */
 bool HuaweiSMCWMI::callInt(const char *name, uint32_t *out, int32_t arg)
 {
     if (!dev) return false;
     UInt32 v = 0;
     IOReturn r;
+    OSObject *res = nullptr;
     if (arg >= 0) {
         OSNumber *n = OSNumber::withNumber((unsigned long long)arg, 32);
         if (!n) return false;
         OSObject *params[1] = { n };
-        r = dev->evaluateInteger(name, &v, params, 1);
+        r = dev->evaluateObject(name, &res, params, 1);
         n->release();
     } else {
-        r = dev->evaluateInteger(name, &v);
+        r = dev->evaluateObject(name, &res);
     }
+    if (r == kIOReturnSuccess) {
+        OSNumber *num = OSDynamicCast(OSNumber, res);
+        if (num) v = num->unsigned32BitValue();
+        else     r = kIOReturnBadArgument;         /* not an integer result */
+    }
+    if (res) res->release();
     record(name, arg, r, v);
     if (r != kIOReturnSuccess) return false;
     *out = v;
@@ -310,6 +330,12 @@ void HuaweiSMCWMI::publishDiagnostics()
 
     /* EC-after-wake probes */
     if (callInt("HPNG", &v))    setProperty("probe-ping", (unsigned long long)v, 32);   /* expect 23130 */
+    {   /* same method through the old evaluateInteger path, for comparison */
+        UInt32 iv = 0;
+        IOReturn ir = dev->evaluateInteger("HPNG", &iv);
+        record("HPNGi", -1, ir, iv);
+        setProperty("probe-ping-evalint", (unsigned long long)iv, 32);
+    }
     if (callInt("HECK", &v))    setProperty("probe-ec-ready", (unsigned long long)v, 32); /* expect 17 */
     if (callInt("HRAW", &v, 0)) setProperty("probe-raw-04", (unsigned long long)v, 32);
     if (callInt("HRAW", &v, 1)) setProperty("probe-raw-0f", (unsigned long long)v, 32);
@@ -410,8 +436,9 @@ void HuaweiSMCWMI::sharedTick()
     if (!ready) return;
     tickCount++;
     uint64_t now = nowNs();
-    bool resumed = lastTickNs && (now - lastTickNs) > 1500000000ULL;   /* gap > 1.5 s: we slept */
-    lastTickNs = now;
+    uint64_t wall = wallNs();
+    bool resumed = lastTickNs && wall > lastTickNs && (wall - lastTickNs) > 1500000000ULL; /* gap > 1.5 s: we slept */
+    lastTickNs = wall;
     bool changed = false;
     if (resumed) {
         cntWakes++;
@@ -487,13 +514,10 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
                 cntCtl++;
             } else ret = kIOReturnBadArgument;
         }
-        if ((o = d->getObject("HWSMC-KbdLevel"))) {
+        if (d->getObject("HWSMC-KbdLevel")) {
+            /* The EC ignores level writes (tested in 0.2): status only. */
             handled = true;
-            OSNumber *n = OSDynamicCast(OSNumber, o);
-            if (n && n->unsigned32BitValue() <= 2) {
-                callVoid("HKBS", n->unsigned32BitValue());
-                cntCtl++;
-            } else ret = kIOReturnBadArgument;
+            ret = kIOReturnUnsupported;
         }
         if ((o = d->getObject("HWSMC-KbdTimeout"))) {
             handled = true;
