@@ -1,10 +1,10 @@
 # HuaweiSMC
 
-Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 0.2.5 is an early step towards fans, temperatures and charger watts as SMC keys, a native keyboard backlight and Huawei hotkeys on macOS.
+Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 0.3 adds fans and EC temperatures as SMC keys (VirtualSMC plugin), on top of Huawei hotkeys, Fn-lock and the Globe key.
 
 It replaces **PWRBNotify**: the power-button code is included unchanged.
 
-## What 0.2.5 does
+## What 0.3 does
 
 | Feature | Where |
 |---|---|
@@ -15,7 +15,8 @@ It replaces **PWRBNotify**: the power-button code is included unchanged.
 | Mic mute on **Fn+F7**, mic LED follows the mute state | `hwsmc` helper |
 | Airplane mode on **Fn+F9** (Wi-Fi + Bluetooth off, restored after) | `hwsmc` helper |
 | Slow-charger notification (event 0x296) | `hwsmc` helper |
-| Fans, temperatures, charger watts, backlight, Fn-lock, charge thresholds in ioreg every 5 s | kext (not SMC yet) |
+| Fan speeds and DDR / mainboard temperatures as SMC keys (Stats, iStat) | kext (VirtualSMC plugin) |
+| Fans, temperatures, charger watts, backlight, Fn-lock, charge thresholds in ioreg every 5 s | kext (`Diagnostics`) |
 
 ### Fn-lock and the macOS setting
 
@@ -30,6 +31,28 @@ A lone Fn tap makes the EC flip its Fn-lock bit and sends nothing else. The kext
 
 After sleep, if the EC changed the bit, the kext quietly restores it without sending Globe.
 
+## SMC keys (0.3)
+
+| Key | Type | Value |
+|---|---|---|
+| `FNum` | ui8 | 2 |
+| `F0Ac`, `F1Ac` | fpe2 | left / right fan rpm |
+| `F0Mn`, `F1Mn` | fpe2 | 0 (the fans can stop) |
+| `F0Mx`, `F1Mx` | fpe2 | `FanMaxRPM` (default 4000) |
+| `TM0P` | sp78 | DDR temperature (EC 0x17) |
+| `Tm0P` | sp78 | mainboard temperature (EC 0x19) |
+
+CPU, battery and GPU temperatures are not duplicated: AMDRyzenCPUPowerManagement,
+SMCBatteryManager and SMCRadeonSensors already publish them.
+
+VirtualSMC may read keys from inside a spinlock, where the EC can't be accessed,
+so the kext keeps a cache: refreshed every 2 s while an app has read a key in the
+last 10 s, otherwise every 30 s (6 EC byte reads each time). The fans can only
+be read, not controlled (the firmware has no fan control interface).
+
+The kext now needs **Lilu** and **VirtualSMC** loaded before it (OpenCore
+`Kernel → Add` order: Lilu, VirtualSMC, ..., HuaweiSMC).
+
 ## Settings (Info.plist, `HuaweiWMI` personality)
 
 | Key | Values | Default |
@@ -39,6 +62,8 @@ After sleep, if the EC changed the bit, the kext quietly restores it without sen
 | `FnLockSync` | `true` / `false` | `true` |
 | `Controls` | `true` / `false` (accept settings from `hwsmc`) | `true` |
 | `Events` | `true` / `false` (send events to the helper) | `true` |
+| `SMCKeys` | `true` / `false` (VirtualSMC plugin) | `true` |
+| `FanMaxRPM` | 1000-10000 (reported fan maximum) | `4000` |
 
 With `HuaweiKey` or `Off`, the Fn-lock bit is never read every tick (it is only written when the macOS setting changes and once after wake).
 
@@ -59,7 +84,7 @@ hwsmc airplane               toggle airplane mode (same as Fn+F9)
 
 ## Build
 
-Push to GitHub. The workflow builds on `macos-26-intel` with [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK), and uploads `HuaweiSMC.zip` (kext and the `helper` folder).
+Push to GitHub. The workflow builds on `macos-26-intel` with [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) and the [Lilu](https://github.com/acidanthera/Lilu) / [VirtualSMC](https://github.com/acidanthera/VirtualSMC) SDK headers, and uploads `HuaweiSMC.zip` (kext and the `helper` folder).
 
 ## Install
 
@@ -121,6 +146,7 @@ it had to be put back.
 
 - macOS 26 (build 25G241), SMBIOS `MacBookPro16,2`, OpenCore
 - No SSDT needed (since 0.2.5)
+- Lilu and VirtualSMC (since 0.3)
 
 ## Disclaimer
 
@@ -128,7 +154,7 @@ Machine-specific: GPIO address, EC fields and WMI event codes come from this lap
 
 ## Credits
 
-- [Acidanthera](https://github.com/acidanthera/MacKernelSDK) – MacKernelSDK
+- [Acidanthera](https://github.com/acidanthera) – MacKernelSDK, Lilu, VirtualSMC SDK
 - Apple – IOKit and IOHID
 - Linux `huawei-wmi` driver – reference for the Huawei WMI interface
 - Built with Claude (Anthropic) as AI contributor
