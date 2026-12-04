@@ -40,6 +40,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/libkern.h>
 #include <kern/clock.h>
 
@@ -47,7 +48,7 @@
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.2.1"
+#define HWSMC_VERSION "0.2.2"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -138,6 +139,8 @@ class HuaweiSMCWMI : public IOHIDEventService {
     uint32_t lastEvent = 0;
 
     bool callInt(const char *name, uint32_t *out, int32_t arg = -1);
+    unsigned callPkg(const char *name, uint32_t *vals, unsigned max);
+    void kbdFirmwareTest(uint32_t level);
     void callVoid(const char *name, uint32_t arg);
     void sendGlobe();
     void publishIdentity();
@@ -212,6 +215,33 @@ bool HuaweiSMCWMI::callInt(const char *name, uint32_t *out, int32_t arg)
     if (r != kIOReturnSuccess) return false;
     *out = v;
     return true;
+}
+
+/* 0.2.2: read a method that returns a Package of integers. After a wake,
+ * integer-returning methods came back as 0 (both evaluateInteger and
+ * evaluateObject) while HSEN's Package stayed correct.
+ * Returns the number of values read (0 on failure). */
+unsigned HuaweiSMCWMI::callPkg(const char *name, uint32_t *vals, unsigned max)
+{
+    if (!dev) return 0;
+    OSObject *res = nullptr;
+    IOReturn r = dev->evaluateObject(name, &res);
+    unsigned n = 0;
+    if (r == kIOReturnSuccess) {
+        OSArray *a = OSDynamicCast(OSArray, res);
+        if (a) {
+            for (unsigned i = 0; i < max && i < a->getCount(); i++) {
+                OSNumber *num = OSDynamicCast(OSNumber, a->getObject(i));
+                vals[i] = num ? num->unsigned32BitValue() : 0xFFFFFFFF;
+            }
+            n = a->getCount() < max ? a->getCount() : max;
+        } else {
+            r = kIOReturnBadArgument;
+        }
+    }
+    if (res) res->release();
+    record(name, -1, r, n ? vals[0] : 0);
+    return n;
 }
 
 void HuaweiSMCWMI::record(const char *name, int32_t arg, IOReturn r, uint32_t v)
@@ -320,27 +350,31 @@ void HuaweiSMCWMI::publishCounters()
 
 void HuaweiSMCWMI::publishDiagnostics()
 {
-    uint32_t v;
-    if (callInt("HFAN", &v, 0)) setProperty("fan-left-rpm",  (unsigned long long)v, 32);
-    if (callInt("HFAN", &v, 1)) setProperty("fan-right-rpm", (unsigned long long)v, 32);
-    if (callInt("HACP", &v))    setProperty("charger-watts", (unsigned long long)v, 32);
-    if (callInt("HKBG", &v))    setProperty("kbd-backlight-level", (unsigned long long)v, 32);
-    if (callInt("HKTG", &v))    setProperty("kbd-backlight-timeout", (unsigned long long)v, 32);
-    if (callInt("HFNG", &v))    setProperty("fnlock-state", (unsigned long long)v, 32);
+    uint32_t st[12];
+    if (callPkg("HSTA", st, 12) == 12) {
+        setProperty("probe-ping",            (unsigned long long)st[0], 32);   /* expect 23130 */
+        setProperty("probe-ec-ready",        (unsigned long long)st[1], 32);   /* expect 17 */
+        setProperty("fnlock-state",          (unsigned long long)st[2], 32);
+        setProperty("charger-watts",         (unsigned long long)st[3], 32);
+        setProperty("fan-left-rpm",          (unsigned long long)st[4], 32);
+        setProperty("fan-right-rpm",         (unsigned long long)st[5], 32);
+        setProperty("kbd-backlight-level",   (unsigned long long)st[6], 32);
+        setProperty("kbd-backlight-timeout", (unsigned long long)st[7], 32);
+        setProperty("probe-raw-04",          (unsigned long long)st[8], 32);
+        setProperty("probe-raw-0f",          (unsigned long long)st[9], 32);
+        setProperty("probe-raw-e9",          (unsigned long long)st[10], 32);
+        setProperty("probe-battery-mv",      (unsigned long long)st[11], 32);
+    }
 
-    /* EC-after-wake probes */
-    if (callInt("HPNG", &v))    setProperty("probe-ping", (unsigned long long)v, 32);   /* expect 23130 */
-    {   /* same method through the old evaluateInteger path, for comparison */
+    /* Keep watching the integer-return problem (should read 0 after a wake) */
+    uint32_t v;
+    if (callInt("HPNG", &v)) setProperty("probe-ping-int", (unsigned long long)v, 32);
+    {
         UInt32 iv = 0;
         IOReturn ir = dev->evaluateInteger("HPNG", &iv);
         record("HPNGi", -1, ir, iv);
         setProperty("probe-ping-evalint", (unsigned long long)iv, 32);
     }
-    if (callInt("HECK", &v))    setProperty("probe-ec-ready", (unsigned long long)v, 32); /* expect 17 */
-    if (callInt("HRAW", &v, 0)) setProperty("probe-raw-04", (unsigned long long)v, 32);
-    if (callInt("HRAW", &v, 1)) setProperty("probe-raw-0f", (unsigned long long)v, 32);
-    if (callInt("HRAW", &v, 2)) setProperty("probe-raw-e9", (unsigned long long)v, 32);
-    if (callInt("HBVL", &v))    setProperty("probe-battery-mv", (unsigned long long)v, 32);
 
     OSObject *res = nullptr;
     if (dev && dev->evaluateObject("HSEN", &res) == kIOReturnSuccess && res) {
@@ -470,8 +504,8 @@ void HuaweiSMCWMI::sharedTick()
 
     /* 2. Fn tap = Globe: watch the Fn-lock bit and put it back. */
     if (mode == kGlobeFnTap) {
-        uint32_t fn;
-        if (callInt("HFNG", &fn) && fn <= 1) {
+        uint32_t fn = 0xFF;
+        if (callPkg("HFNP", &fn, 1) == 1 && fn <= 1) {
             if (fnDesired < 0) {
                 fnDesired = (int32_t)fn;              /* adopt the boot state */
                 changed = true;
@@ -514,6 +548,15 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
                 cntCtl++;
             } else ret = kIOReturnBadArgument;
         }
+        if ((o = d->getObject("HWSMC-KbdFW"))) {
+            /* Test: Huawei's own WMI path (WME1 -> SLIV), same register. */
+            handled = true;
+            OSNumber *n = OSDynamicCast(OSNumber, o);
+            if (n && n->unsigned32BitValue() <= 2) {
+                kbdFirmwareTest(n->unsigned32BitValue());
+                cntCtl++;
+            } else ret = kIOReturnBadArgument;
+        }
         if (d->getObject("HWSMC-KbdLevel")) {
             /* The EC ignores level writes (tested in 0.2): status only. */
             handled = true;
@@ -536,6 +579,37 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
         }
     }
     return super::setProperties(properties);
+}
+
+/* WME1(instance 0, method 0, Buffer { MFID 2, SFID 7, KBLV }) -> SLIV.
+ * SLIV rejects KBLV > 4 and writes KBBL = KBLV / 2, so level 0/1/2 -> 0/2/4. */
+void HuaweiSMCWMI::kbdFirmwareTest(uint32_t level)
+{
+    uint8_t buf[8] = { 0x02, 0x07, (uint8_t)(level * 2), 0, 0, 0, 0, 0 };
+    OSNumber *a0 = OSNumber::withNumber(0ULL, 32);
+    OSNumber *a1 = OSNumber::withNumber(0ULL, 32);
+    OSData   *a2 = OSData::withBytes(buf, sizeof(buf));
+    uint32_t stat = 0xFFFFFFFF;
+    IOReturn r = kIOReturnNoMemory;
+    if (a0 && a1 && a2) {
+        OSObject *params[3] = { a0, a1, a2 };
+        OSObject *res = nullptr;
+        r = dev->evaluateObject("WME1", &res, params, 3);
+        OSArray *pkg = OSDynamicCast(OSArray, res);
+        if (pkg && pkg->getCount() >= 2) {
+            OSData *out = OSDynamicCast(OSData, pkg->getObject(1));
+            if (out && out->getLength() >= 1)
+                stat = ((const uint8_t *)out->getBytesNoCopy())[0];
+        }
+        if (res) res->release();
+    }
+    if (a0) a0->release();
+    if (a1) a1->release();
+    if (a2) a2->release();
+    record("WME1-SLIV", -1, r, stat);
+    setProperty("kbdfw-requested", (unsigned long long)level, 32);
+    setProperty("kbdfw-stat", (unsigned long long)stat, 32);     /* 0 = firmware accepted */
+    IOLog("HuaweiSMC: SLIV test level %u -> ret 0x%x stat %u\n", level, r, stat);
 }
 
 bool HuaweiSMCWMI::boolProp(const char *key, bool def)
@@ -564,8 +638,8 @@ bool HuaweiSMCWMI::start(IOService *provider)
     events      = boolProp("Events", true);
 
     /* SSDT present? */
-    uint32_t probeVal;
-    ssdt = callInt("HACP", &probeVal);
+    uint32_t probeVals[12];
+    ssdt = callPkg("HSTA", probeVals, 12) == 12;
     setProperty("ssdt-hwsmc", ssdt);
     if (!ssdt) IOLog("HuaweiSMC: SSDT-HWSMC methods not found, Fn and diagnostics disabled\n");
 

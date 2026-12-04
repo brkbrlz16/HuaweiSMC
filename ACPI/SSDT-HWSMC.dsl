@@ -124,6 +124,48 @@ DefinitionBlock ("", "SSDT", 2, "HACK", "HWSMC", 0x00000000)
             Return (Zero)
         }
 
+        /* ---- 0.2.2: package-returning readers ----
+         * After a wake, every method here that returns a plain integer came
+         * back as 0 in macOS, while HSEN (which returns a Package) stayed
+         * correct. So all reads now come back inside a Package. */
+
+        /* Fn-lock state for the 100 ms tick: Package (1) {FNLE or 0xFF} */
+        Method (HFNP, 0, NotSerialized)
+        {
+            Local0 = Package (0x01) {0xFF}
+            If (\_SB.PCI0.LPC0.ECOK ())
+            {
+                Local0 [Zero] = \_SB.PCI0.LPC0.EC0.FNLE
+            }
+            Return (Local0)
+        }
+
+        /* Everything else, every 5 s:
+         *  0 ping (0x5A5A)   1 (ECOK << 4) | OKEC   2 FNLE   3 ACPW (W)
+         *  4 LFSV (rpm)      5 RFSV (rpm)           6 KBBL   7 KBLD (s)
+         *  8 raw 0x04        9 raw 0x0F            10 raw 0xE9
+         * 11 battery mV (firmware _BST) */
+        Method (HSTA, 0, NotSerialized)
+        {
+            Local0 = Package (0x0C) {0x5A5A, 0, 0xFF, 0, 0, 0, 0xFF, 0xFFFF, 0, 0, 0, 0}
+            Local0 [One] = ((\_SB.PCI0.LPC0.ECOK () << 0x04) | \_SB.PCI0.LPC0.EC0.OKEC)
+            If (\_SB.PCI0.LPC0.ECOK ())
+            {
+                Local0 [0x02] = \_SB.PCI0.LPC0.EC0.FNLE
+                Local0 [0x03] = \_SB.PCI0.LPC0.EC0.ACPW
+                Local0 [0x04] = \_SB.PCI0.LPC0.EC0.LFSV
+                Local0 [0x05] = \_SB.PCI0.LPC0.EC0.RFSV
+                Local0 [0x06] = \_SB.PCI0.LPC0.EC0.KBBL
+                Local0 [0x07] = \_SB.PCI0.LPC0.EC0.KBLD
+                Local0 [0x08] = \_SB.PCI0.LPC0.EC0.HR04
+                Local0 [0x09] = \_SB.PCI0.LPC0.EC0.HR0F
+                Local0 [0x0A] = \_SB.PCI0.LPC0.EC0.HRE9
+            }
+            Local1 = \_SB.BATT._BST ()
+            Local0 [0x0B] = DerefOf (Local1 [0x03])
+            Return (Local0)
+        }
+
         /* Temperatures (C): CPU, TC1, TCNC, TCGN, TCVN, DDR, TC2, MB, BATT */
         Method (HSEN, 0, NotSerialized)
         {

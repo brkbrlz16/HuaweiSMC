@@ -1,10 +1,10 @@
 # HuaweiSMC
 
-Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 0.2.1 is an early step towards fans, temperatures and charger watts as SMC keys, a native keyboard backlight and Huawei hotkeys on macOS.
+Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 0.2.2 is an early step towards fans, temperatures and charger watts as SMC keys, a native keyboard backlight and Huawei hotkeys on macOS.
 
 It replaces **PWRBNotify**: the power-button code is included unchanged.
 
-## What 0.2.1 does
+## What 0.2.2 does
 
 | Feature | Where |
 |---|---|
@@ -88,7 +88,7 @@ In the `HuaweiSMCWMI` output, look for `ssdt-hwsmc = Yes`, `globe-mode`, `fan-le
 | Property | Expected | Meaning if not |
 |---|---|---|
 | `probe-ping` | 23130 | SSDT methods can't be called |
-| `probe-ping-evalint` | 23130 | same method via `evaluateInteger` (returned 0 after wake in 0.2) |
+| `probe-ping-int`, `probe-ping-evalint` | 23130 | the same value returned as a plain integer; both read 0 after a wake on 0.2.1, which is why 0.2.2 reads everything through Packages (`HSTA`, `HFNP`) |
 | `probe-ec-ready` | 17 | firmware thinks the EC is not ready |
 | `probe-raw-0f` | charger watts | our own EC region returns nothing |
 | `probe-battery-mv` | ~12000 | the firmware's battery method fails too |
