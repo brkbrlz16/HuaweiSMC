@@ -79,7 +79,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.3.1"
+#define HWSMC_VERSION "0.3.2"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -175,16 +175,12 @@ class HuaweiSMCWMI : public IOHIDEventService {
     IOACPIPlatformDevice *dev = nullptr;
     IOACPIPlatformDevice *ec  = nullptr;      /* 0.2.3: EC0 (PNP0C09), read directly */
     uint32_t ecFindTries = 0;                 /* 0.2.4: EC0 registers after us; keep looking */
-    IOACPIPlatformDevice *batt = nullptr;     /* 0.3.1: BATT (PNP0C0A), for the CHLS probe */
-    uint32_t cntChlsOk = 0, cntChlsBad = 0, cntChlsMismatch = 0;
-    bool findBatt();
-    void probeChls();
     uint32_t chgStop = 0;                     /* 0.2.5: 0 = charge control off (never writes) */
 
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.3.1"),
+        parseModuleVersion("0.3.2"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -502,7 +498,6 @@ void HuaweiSMCWMI::publishDiagnostics()
      * or by PC Manager). Read only: the kext never writes them. */
     if (ecRead(EC_SCRS, &b))   setProperty("charge-start-pct", (unsigned long long)b, 32);
     if (ecRead(EC_TCRS, &b))   setProperty("charge-stop-pct",  (unsigned long long)b, 32);
-    if (ec) probeChls();
 
     static const struct { const char *name; uint8_t off; } temps[9] = {
         { "cpu", 0x10 }, { "typec1", 0x12 }, { "tcnc", 0x13 }, { "tcgn", 0x15 }, { "tcvn", 0x16 },
@@ -799,70 +794,6 @@ void HuaweiSMCWMI::refreshSensors()
     cntSensorRefresh++;
 }
 
-/* 0.3.1: CHLS probe. Your SSDT-CHLS adds \_SB.BATT.CGBT (-> firmware GBTT),
- * which returns Buffer { STAT, start %, stop % }. Our own SSDT's methods went
- * bad after a wake; this checks whether CHLS does too, by comparing CGBT's
- * answer with the EC bytes read directly. Read only. */
-bool HuaweiSMCWMI::findBatt()
-{
-    OSDictionary *m = IOService::nameMatching("PNP0C0A");
-    if (!m) return false;
-    OSIterator *it = IOService::getMatchingServices(m);
-    m->release();
-    if (!it) return false;
-    OSObject *o;
-    while ((o = it->getNextObject())) {
-        IOACPIPlatformDevice *d = OSDynamicCast(IOACPIPlatformDevice, o);
-        if (d) { batt = d; batt->retain(); break; }
-    }
-    it->release();
-    return batt != nullptr;
-}
-
-void HuaweiSMCWMI::probeChls()
-{
-    if (!batt && !findBatt()) return;
-    uint8_t buf[8] = {};
-    OSData *arg = OSData::withBytes(buf, sizeof(buf));
-    if (!arg) return;
-    OSObject *params[1] = { arg };
-    OSObject *res = nullptr;
-    IOReturn r = batt->evaluateObject("CGBT", &res, params, 1);
-    arg->release();
-
-    uint32_t start = 0xFF, stop = 0xFF;
-    bool ok = false;
-    if (r == kIOReturnSuccess) {
-        OSData *out = OSDynamicCast(OSData, res);
-        if (out && out->getLength() >= 3) {
-            const uint8_t *b = (const uint8_t *)out->getBytesNoCopy();
-            start = b[1];
-            stop  = b[2];
-            ok = true;
-        }
-    }
-    if (res) res->release();
-    record("CGBT", -1, r, ok ? (start << 8 | stop) : 0xFFFF);
-    setProperty("chls-present", r != kIOReturnNoResources && r != kIOReturnUnsupported && r != kIOReturnNotFound);
-
-    uint8_t ecStart, ecStop;
-    if (ok && ecRead(EC_SCRS, &ecStart) && ecRead(EC_TCRS, &ecStop)) {
-        bool match = (start == ecStart && stop == ecStop);
-        if (match) cntChlsOk++; else cntChlsMismatch++;
-        char txt[64];
-        snprintf(txt, sizeof(txt), "CHLS %u/%u vs EC %u/%u", start, stop, ecStart, ecStop);
-        setProperty("chls-probe", txt);
-        setProperty("chls-match", match);
-    } else if (!ok) {
-        cntChlsBad++;
-        setProperty("chls-probe", "CGBT returned no valid buffer");
-        setProperty("chls-match", false);
-    }
-    setProperty("chls-ok",       (unsigned long long)cntChlsOk, 32);
-    setProperty("chls-mismatch", (unsigned long long)cntChlsMismatch, 32);
-    setProperty("chls-bad",      (unsigned long long)cntChlsBad, 32);
-}
-
 /* Optional charge control (off unless the user sets a limit with hwsmc).
  * Rules (same as the CHLS v7.2 logic): stop 50..100, start = stop - 5,
  * stop 100 -> 95/100 (Huawei fixed-100 mode). Never 0/0: that switches the
@@ -965,7 +896,6 @@ void HuaweiSMCWMI::stop(IOService *provider)
 void HuaweiSMCWMI::free()
 {
     if (ec) { ec->release(); ec = nullptr; }
-    if (batt) { batt->release(); batt = nullptr; }
     if (statLock) { IOLockFree(statLock); statLock = nullptr; }
     super::free();
 }
