@@ -4,7 +4,7 @@ Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 
 
 It replaces **PWRBNotify**: the power-button code is included unchanged.
 
-## What 0.3.6 does
+## What 0.3.7 does
 
 | Feature | Where |
 |---|---|
@@ -30,12 +30,16 @@ It replaces **PWRBNotify**: the power-button code is included unchanged.
 
 ### How the Fn tap works
 
-**0.3.6 test:** after a Globe tap the EC can stay in hotkey mode even though
+**0.3.7 test:** after a Globe tap the EC can stay in hotkey mode even though
 the Fn-lock bit was put back, until an Fn+F-key combo is pressed. `hwsmc fnfix
 0|1|2|3` switches between ways of undoing the tap, live (not saved; `FnFix` in
 Info.plist sets the default): 0 = put the bit back at once (old), 1 = put it back
 500 ms later, 2 = leave the bit, flip FNMD (bit 0) instead, 3 = put it back, then
-flip FNMD and back.
+flip FNMD and back. None of 0-3 fixed it (0.3.6 results).
+
+**0.3.7 test:** `hwsmc fnfix 4` sends Globe on a tap and writes nothing; `hwsmc
+fnbits 0..3` then sets bit 0 (FNMD) and bit 1 (FNLE) by hand, to map what the
+EC does in the state a tap leaves it in.
 
 A lone Fn tap makes the EC flip its Fn-lock bit and sends nothing else. The kext checks that bit on the power button's existing 100 ms timer (no extra timer, no extra wakeups). When the bit flips, it puts it back and sends a Globe key press. The F-row stays in the mode it had at boot.
 
@@ -143,7 +147,7 @@ the APU power limit itself: 45 W balanced, 54 W performance. It only works on
 AC; on battery the firmware refuses (event 0x2A6, the helper shows a
 notification). If RyzenStatus also sets power limits, whichever writes last wins.
 
-Like PC Manager, the helper also requires at least 20% battery (0.3.6):
+Like PC Manager, the helper also requires at least 20% battery (0.3.7):
 `hwsmc perf on` refuses below that, and if Fn+P turns it on below 20% the daemon
 switches back to balanced and shows a notification. The firmware turns
 performance mode off on sleep and restart, as in Windows. Fn+P works natively.

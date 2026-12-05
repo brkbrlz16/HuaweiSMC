@@ -81,7 +81,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.3.6"
+#define HWSMC_VERSION "0.3.7"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -182,7 +182,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.3.6"),
+        parseModuleVersion("0.3.7"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -215,11 +215,12 @@ class HuaweiSMCWMI : public IOHIDEventService {
 
     /* Fn-lock tracking */
     int32_t  fnDesired = -1;          /* the state we keep the EC in */
-    /* 0.3.6 experiment: how a Fn tap is undone (HWSMC-FnFix / "FnFix").
+    /* 0.3.7 experiment: how a Fn tap is undone (HWSMC-FnFix / "FnFix").
      *   0 restore FNLE at once (0.1-0.3.5)
      *   1 restore FNLE 500 ms later (EC may still be busy with the tap)
      *   2 leave FNLE, flip FNMD instead (LED then follows each tap)
-     *   3 restore FNLE at once, then flip FNMD and back (nudge the EC) */
+     *   3 restore FNLE at once, then flip FNMD and back (nudge the EC)
+     *   4 (0.3.7) manual: send Globe, write nothing; HWSMC-FnBits sets bits */
     uint32_t fnFix = 0;
     uint32_t fnPendingTicks = 0;
     uint8_t  fnPendingAction = 0;
@@ -423,11 +424,11 @@ bool HuaweiSMCWMI::fnmdSet(uint32_t state)
 /* Switch the Fn-tap undo method; leave the EC as it was before the experiment. */
 void HuaweiSMCWMI::setFnFix(uint32_t m)
 {
-    if (fnFix == 2 || fnPendingAction == 3) fnmdSet(fnmdSaved);
+    if (fnFix == 2 || fnFix == 4 || fnPendingAction == 3) fnmdSet(fnmdSaved);
     fnPendingTicks = 0;
     fnPendingAction = 0;
     if (fnDesired >= 0) fnSet((uint32_t)fnDesired);
-    if (m == 2) {
+    if (m == 2 || m == 4) {
         uint32_t v = 0;
         if (fnmdGet(&v)) fnmdSaved = v;
         fnleBase = fnDesired;
@@ -687,7 +688,7 @@ void HuaweiSMCWMI::sharedTick()
 
     /* 2. Fn tap = Globe: watch the Fn-lock bit and put it back. */
     if (mode == kGlobeFnTap && fnPendingTicks) {
-        /* a delayed step of the 0.3.6 experiment; no tap detection meanwhile */
+        /* a delayed step of the 0.3.7 experiment; no tap detection meanwhile */
         if (--fnPendingTicks == 0) {
             if (fnPendingAction == 1) fnSet((uint32_t)fnDesired);
             else if (fnPendingAction == 3) fnmdSet(fnmdSaved);
@@ -700,14 +701,14 @@ void HuaweiSMCWMI::sharedTick()
                 fnDesired = (int32_t)fn;              /* adopt the boot state */
                 fnleBase = fnDesired;
                 changed = true;
-            } else if (fnFix == 2) {
+            } else if (fnFix == 2 || fnFix == 4) {
                 if ((int32_t)fn != fnleBase) {
                     fnleBase = (int32_t)fn;
                     if (resumed) {
                         cntFnResync++;
                     } else {
                         uint32_t m = 0;
-                        if (fnmdGet(&m)) fnmdSet(m ^ 1);   /* cancel the tap's effect */
+                        if (fnFix == 2 && fnmdGet(&m)) fnmdSet(m ^ 1);   /* cancel the tap's effect */
                         cntFnFix++;
                         sendGlobe();
                     }
@@ -805,8 +806,20 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
         if ((o = d->getObject("HWSMC-FnFix"))) {
             handled = true;
             OSNumber *n = OSDynamicCast(OSNumber, o);
-            if (n && n->unsigned32BitValue() <= 3) {
+            if (n && n->unsigned32BitValue() <= 4) {
                 setFnFix(n->unsigned32BitValue());
+                cntCtl++;
+            } else ret = kIOReturnBadArgument;
+        }
+        if ((o = d->getObject("HWSMC-FnBits"))) {
+            /* 0.3.7 experiment, fnfix 4 only: bit 0 = FNMD, bit 1 = FNLE */
+            handled = true;
+            OSNumber *n = OSDynamicCast(OSNumber, o);
+            uint8_t b;
+            if (fnFix == 4 && n && n->unsigned32BitValue() <= 3 && ecRead(EC_FNLOCK, &b)) {
+                uint32_t v = n->unsigned32BitValue();
+                ecWrite(EC_FNLOCK, (uint8_t)((b & ~0x03) | v));
+                fnleBase = (int32_t)((v >> 1) & 1);
                 cntCtl++;
             } else ret = kIOReturnBadArgument;
         }

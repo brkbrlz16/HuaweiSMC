@@ -456,7 +456,8 @@ func usage() -> Never {
            hwsmc micled 0|1
            hwsmc chargelimit off|50..100
            hwsmc perf on|off|status
-           hwsmc fnfix 0|1|2|3   (test: how a Fn tap is undone)
+           hwsmc fnfix 0|1|2|3|4 (test: how a Fn tap is undone)
+           hwsmc fnbits 0|1|2|3  (test, with fnfix 4: set the two Fn bits)
            hwsmc mic
            hwsmc airplane
            hwsmc daemon
@@ -516,8 +517,16 @@ case "perf":
 case "fnfix":
     // 0.3.6 experiment: how a Fn tap (Globe) is undone in the EC. Not saved:
     // a restart goes back to the Info.plist value (FnFix, default 0).
-    guard args.count == 3, let m = Int(args[2]), (0...3).contains(m) else { usage() }
+    guard args.count == 3, let m = Int(args[2]), (0...4).contains(m) else { usage() }
     exit(setProp("HWSMC-FnFix", m) ? 0 : 1)
+case "fnbits":
+    // 0.3.7 experiment (needs `hwsmc fnfix 4`): set EC 0x04 bits, 0..3
+    // (bit 0 = FNMD, bit 1 = FNLE / LED).
+    guard args.count == 3, let v = Int(args[2]), (0...3).contains(v) else { usage() }
+    if !setProp("HWSMC-FnBits", v) { print("Failed. Run `hwsmc fnfix 4` first."); exit(1) }
+    let svc = findService()
+    if svc != 0 { refreshSnapshot(); print("EC 0x04 = \((getProp(svc, "probe-raw-04") as? NSNumber)?.intValue ?? -1)"); IOObjectRelease(svc) }
+    exit(0)
 case "mic":
     toggleMic()
 case "airplane":
