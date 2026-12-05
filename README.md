@@ -182,6 +182,16 @@ kext never writes the thresholds. While it is on:
 - 0.4.6: SMCBatteryManager doesn't register as a service, so IOKit matching
   can't find it; the kext now finds it by walking the registry (used for
   `macos-charge-limit` and when turning the custom limit off)
+- 0.4.7: "Charge to Full Now" (`HWSMC-ChargeToFull`, shown as `charge-to-full`):
+  charges to 100% once, then the custom limit applies again by itself (when the
+  battery is full or the charger is unplugged). `HWSMC-HelperRequest` lets the
+  settings pane ask the helper for things (1 = uninstall)
+  - "full" means the EC's fully-charged bit, remaining = full charge capacity,
+    or 95%+ (where the VirtualSMC fork reports "fully charged") with no charge
+    current for a minute; progress in `charge-to-full-status`
+  - the keyboard backlight level (F3) is watched and sent to the helper
+    (events 0xC010..0xC012); `HWSMC-KbdLevel` tests whether it can be set
+    (`hwsmc kbdlevel`), result in `kbd-level-test`
 
 `charge-control` shows the active limit (0 = off), `charge-reapplied` how often
 it had to be put back.

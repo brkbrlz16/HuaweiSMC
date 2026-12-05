@@ -6,7 +6,7 @@ BIN      := $(KEXT)/Contents/MacOS/HuaweiSMC
 
 COMMON := -arch x86_64 -mmacosx-version-min=10.13 -isysroot $(SYSROOT) \
           -I$(SDK_DIR)/Headers -ILilu/Lilu -IVirtualSMC \
-          -DPRODUCT_NAME=HuaweiSMC -DMODULE_VERSION=0.4.6 \
+          -DPRODUCT_NAME=HuaweiSMC -DMODULE_VERSION=0.4.7 \
           -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
           -fno-builtin -fno-common -fno-stack-protector \
           -mkernel -fapple-kext -O2 -Wall -Wno-unused-parameter -Wno-deprecated-declarations -Wno-mismatched-tags
