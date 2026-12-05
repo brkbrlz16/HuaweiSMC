@@ -4,7 +4,7 @@ Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 
 
 It replaces **PWRBNotify**: the power-button code is included unchanged.
 
-## What 0.3.2 does
+## What 0.3.3 does
 
 | Feature | Where |
 |---|---|
@@ -78,6 +78,7 @@ hwsmc status                 what the kext reports
 hwsmc kbdtimeout 0|5|10|15|30|60|300   backlight timeout in seconds (0 = never)
 hwsmc micled 0|1             mic LED
 hwsmc chargelimit off|50..100  kext-enforced charge limit (see below)
+hwsmc perf on|off|status       Huawei performance mode
 hwsmc mic                    toggle mic mute (same as Fn+F7)
 hwsmc airplane               toggle airplane mode (same as Fn+F9)
 ```
@@ -123,6 +124,14 @@ Fn-lock change is put back quietly (no Globe key).
 
 `charge-start-pct` / `charge-stop-pct` show the charge thresholds the EC holds
 (set by macOS through SSDT-CHLS, or by Huawei PC Manager).
+
+### Performance mode (0.3.3)
+
+`hwsmc perf on|off|status` switches Huawei's performance mode through the
+firmware's own `STUB` method, the same call PC Manager makes. The firmware sets
+the APU power limit itself: 45 W balanced, 54 W performance. It only works on
+AC; on battery the firmware refuses (event 0x2A6, the helper shows a
+notification). If RyzenStatus also sets power limits, whichever writes last wins.
 
 ### Optional charge control
 

@@ -74,12 +74,13 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define EC_KBBL     0xE9   /* backlight level 0/1/2 (status only) */
 #define EC_SCRS     0xB0   /* charge start threshold % */
 #define EC_TCRS     0xB1   /* charge stop threshold % */
+#define EC_OKTS     0x63   /* Huawei performance mode: 0 balanced (45 W), 1 performance (54 W, AC only) */
 
 #ifndef kIOACPIMessageDeviceNotification
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.3.2"
+#define HWSMC_VERSION "0.3.3"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -180,7 +181,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.3.2"),
+        parseModuleVersion("0.3.3"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -193,6 +194,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     static bool vsmcHandler(void *target, void *refCon, IOService *vsmc, IONotifier *notifier);
     uint32_t cntChgApply = 0;
     void applyChargeLimit();
+    IOReturn setPerfMode(uint32_t on);
     GlobeMode mode = kGlobeFnTap;
     bool diagnostics = true;
     bool fnSync = true;
@@ -498,6 +500,7 @@ void HuaweiSMCWMI::publishDiagnostics()
      * or by PC Manager). Read only: the kext never writes them. */
     if (ecRead(EC_SCRS, &b))   setProperty("charge-start-pct", (unsigned long long)b, 32);
     if (ecRead(EC_TCRS, &b))   setProperty("charge-stop-pct",  (unsigned long long)b, 32);
+    if (ecRead(EC_OKTS, &b))   setProperty("perf-mode", (unsigned long long)b, 32);
 
     static const struct { const char *name; uint8_t off; } temps[9] = {
         { "cpu", 0x10 }, { "typec1", 0x12 }, { "tcnc", 0x13 }, { "tcgn", 0x15 }, { "tcvn", 0x16 },
@@ -693,6 +696,15 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
                 cntCtl++;
             } else ret = kIOReturnBadArgument;
         }
+        if ((o = d->getObject("HWSMC-Perf"))) {
+            handled = true;
+            OSNumber *n = OSDynamicCast(OSNumber, o);
+            if (n && n->unsigned32BitValue() <= 1) {
+                IOReturn pr = setPerfMode(n->unsigned32BitValue());
+                if (pr != kIOReturnSuccess) ret = pr;
+                cntCtl++;
+            } else ret = kIOReturnBadArgument;
+        }
         if ((o = d->getObject("HWSMC-ChargeLimit"))) {
             handled = true;
             OSNumber *n = OSDynamicCast(OSNumber, o);
@@ -792,6 +804,41 @@ void HuaweiSMCWMI::refreshSensors()
     if (ecRead(0x17, &b))      atomic_store_explicit(&gTempC[0], (int32_t)b, memory_order_relaxed);
     if (ecRead(0x19, &b))      atomic_store_explicit(&gTempC[1], (int32_t)b, memory_order_relaxed);
     cntSensorRefresh++;
+}
+
+/* 0.3.3: Huawei performance mode, through the firmware's own STUB method
+ * (WME1 with Buffer { MFID 4, SFID 0x0F, on/off }), the same call PC Manager
+ * makes. Firmware methods keep working after a wake (only OpenCore-injected
+ * SSDT methods broke). The firmware then applies its own APU power limit:
+ * 45 W balanced, 54 W performance. It refuses on battery (event 0x2A6). */
+IOReturn HuaweiSMCWMI::setPerfMode(uint32_t on)
+{
+    uint8_t buf[8] = { 0x04, 0x0F, (uint8_t)(on ? 1 : 0), 0, 0, 0, 0, 0 };
+    OSNumber *a0 = OSNumber::withNumber(0ULL, 32);
+    OSNumber *a1 = OSNumber::withNumber(0ULL, 32);
+    OSData   *a2 = OSData::withBytes(buf, sizeof(buf));
+    IOReturn r = kIOReturnNoMemory;
+    uint32_t stat = 0xFFFFFFFF;
+    if (a0 && a1 && a2 && dev) {
+        OSObject *params[3] = { a0, a1, a2 };
+        OSObject *res = nullptr;
+        r = dev->evaluateObject("WME1", &res, params, 3);
+        OSArray *pkg = OSDynamicCast(OSArray, res);
+        if (pkg && pkg->getCount() >= 2) {
+            OSData *out = OSDynamicCast(OSData, pkg->getObject(1));
+            if (out && out->getLength() >= 1)
+                stat = ((const uint8_t *)out->getBytesNoCopy())[0];
+        }
+        if (res) res->release();
+    }
+    if (a0) a0->release();
+    if (a1) a1->release();
+    if (a2) a2->release();
+    record("STUB", -1, r, stat);
+    uint8_t b;
+    if (ecRead(EC_OKTS, &b)) setProperty("perf-mode", (unsigned long long)b, 32);
+    IOLog("HuaweiSMC: performance mode %s -> ret 0x%x stat %u\n", on ? "on" : "off", r, stat);
+    return r;
 }
 
 /* Optional charge control (off unless the user sets a limit with hwsmc).

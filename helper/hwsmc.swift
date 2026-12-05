@@ -6,6 +6,7 @@
 //   hwsmc kbdtimeout N      backlight timeout: 0 (never), 5, 10, 15, 30, 60, 300 s
 //   hwsmc micled 0|1        mic LED off / on
 //   hwsmc chargelimit off|50..100   kext-enforced charge limit (overrides macOS's while on)
+//   hwsmc perf on|off|status  Huawei performance mode (firmware: 54 W on AC, 45 W balanced)
 //   hwsmc mic               toggle mic mute (same as Fn+F7)
 //   hwsmc airplane          toggle airplane mode (same as Fn+F9)
 //
@@ -21,6 +22,9 @@ import CoreWLAN
 let EV_MICMUTE: UInt32  = 0x287
 let EV_AIRPLANE: UInt32 = 0x289
 let EV_SLOWCHG: UInt32  = 0x296
+let EV_PERF_OFF: UInt32 = 0x2A0
+let EV_PERF_ON: UInt32  = 0x2A1
+let EV_PERF_REFUSED: UInt32 = 0x2A6
 // iokit_vendor_specific_msg(0x101); the kext also publishes it as "event-message-type"
 var eventMessageType: UInt32 = 0xE3FF_8101
 
@@ -241,13 +245,26 @@ func handleEvent(_ code: UInt32) {
     case EV_MICMUTE:  toggleMic()
     case EV_AIRPLANE: toggleAirplane()
     case EV_SLOWCHG:
-        var watts = ""
-        let svc = findService()
-        if svc != 0 {
-            if let w = getProp(svc, "charger-watts") as? NSNumber, w.intValue > 0 { watts = " (\(w.intValue) W)" }
-            IOObjectRelease(svc)
+        // The kext refreshes charger-watts every 5 s; wait so the value is current.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+            var watts = 0
+            let svc = findService()
+            if svc != 0 {
+                if let w = getProp(svc, "charger-watts") as? NSNumber { watts = w.intValue }
+                IOObjectRelease(svc)
+            }
+            if watts == 0 {
+                notify("Charger Not Supported", "This charger isn't supplying power. Your Mac isn't charging.")
+            } else {
+                notify("Slow Charger", "This charger supplies \(watts) W. Use a higher-wattage charger to charge at full speed.")
+            }
         }
-        notify("Charger", "This charger may charge slowly or not at all\(watts).")
+    case EV_PERF_ON:
+        notify("Performance Mode", "On: the processor may use up to 54 W while plugged in.")
+    case EV_PERF_OFF:
+        notify("Performance Mode", "Off: balanced (up to 45 W).")
+    case EV_PERF_REFUSED:
+        notify("Performance Mode", "Performance mode needs the charger connected.")
     default: break
     }
 }
@@ -310,7 +327,7 @@ func status() {
                 "events-total", "event-last", "events-micmute", "events-airplane", "events-huaweikey",
                 "events-slowcharger", "controls-applied",
                 "wakes", "seconds-since-wake", "ec-direct", "ec-path", "ec-found-after-tries", "wake-notifier", "probe-raw-04", "mic-led-ec",
-                "charge-start-pct", "charge-stop-pct", "charge-control", "charge-reapplied",
+                "charge-start-pct", "charge-stop-pct", "charge-control", "charge-reapplied", "perf-mode",
                 "smc-keys", "smc-handler", "smc-submitted", "smc-submit-ret", "acpi-calls"]
     for k in keys {
         if let v = getProp(svc, k) { print("\(k): \(v)") }
@@ -324,6 +341,7 @@ func usage() -> Never {
            hwsmc kbdtimeout 0|5|10|15|30|60|300
            hwsmc micled 0|1
            hwsmc chargelimit off|50..100
+           hwsmc perf on|off|status
            hwsmc mic
            hwsmc airplane
            hwsmc daemon
@@ -362,6 +380,19 @@ case "chargelimit":
         exit(0)
     }
     exit(1)
+case "perf":
+    guard args.count == 3 else { usage() }
+    switch args[2] {
+    case "on":  exit(setProp("HWSMC-Perf", 1) ? 0 : 1)
+    case "off": exit(setProp("HWSMC-Perf", 0) ? 0 : 1)
+    case "status":
+        let svc = findService()
+        guard svc != 0 else { print("HuaweiSMC kext not found"); exit(1) }
+        let v = (getProp(svc, "perf-mode") as? NSNumber)?.intValue ?? -1
+        IOObjectRelease(svc)
+        print(v == 1 ? "performance (up to 54 W on AC)" : v == 0 ? "balanced (up to 45 W)" : "unknown")
+    default: usage()
+    }
 case "mic":
     toggleMic()
 case "airplane":
