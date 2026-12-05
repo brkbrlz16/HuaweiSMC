@@ -101,7 +101,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.4.4"
+#define HWSMC_VERSION "0.4.5"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -227,7 +227,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.4.4"),
+        parseModuleVersion("0.4.5"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -243,10 +243,10 @@ class HuaweiSMCWMI : public IOHIDEventService {
     bool wmiCall(uint8_t mfid, uint8_t sfid, uint8_t arg, uint8_t *out, uint32_t outLen, const char *tag);
     static bool vsmcHandler(void *target, void *refCon, IOService *vsmc, IONotifier *notifier);
     uint32_t cntChgApply = 0;
-    /* 0.4.4: charge limit kept in NVRAM, so it applies from boot (before login) */
+    /* 0.4.5: charge limit kept in NVRAM, so it applies from boot (before login) */
     bool     nvramLoaded = false;
     uint32_t nvramTries = 0;
-    int32_t  nvramPending = -1;               /* 0.4.4: limit to save from the tick (kernel context) */
+    int32_t  nvramPending = -1;               /* 0.4.5: limit to save from the tick (kernel context) */
     void applyChargeLimit();
     IOReturn setPerfMode(uint32_t on);
     GlobeMode mode = kGlobeFnTap;
@@ -293,6 +293,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     void loadChargeLimitFromNVRAM();
     void saveChargeLimitToNVRAM(uint32_t v);
     void restoreMacOSThresholds();
+    void publishMacOSChargeLimit();
     void sendGlobe();
     void publishIdentity();
     void publishCounters();
@@ -575,7 +576,25 @@ void HuaweiSMCWMI::publishDiagnostics()
     if (t) { setProperty("temperatures-c", t); t->release(); }
 
     publishPower();
+    publishMacOSChargeLimit();
     publishCallStats();
+}
+
+/* 0.4.5: pass on the VirtualSMC fork's charge-limit state (SMCBatteryManager
+ * "ChargeLimit": what macOS last asked for). The settings pane runs in System
+ * Settings' sandboxed pane loader, which may read this kext but not the fork. */
+void HuaweiSMCWMI::publishMacOSChargeLimit()
+{
+    OSDictionary *match = IOService::serviceMatching("SMCBatteryManager");
+    IOService *bm = match ? IOService::copyMatchingService(match) : nullptr;
+    if (match) match->release();
+    if (!bm) return;
+    OSDictionary *cl = OSDynamicCast(OSDictionary, bm->getProperty("ChargeLimit"));
+    if (cl) {
+        OSDictionary *copy = OSDictionary::withDictionary(cl);
+        if (copy) { setProperty("macos-charge-limit", copy); copy->release(); }
+    }
+    bm->release();
 }
 
 /* 0.4: input / battery / system power. Input = V x I of the USB-C port the
@@ -597,7 +616,7 @@ bool HuaweiSMCWMI::readPower(HWPower &p)
         if (w & 0x8000) p.batMa = (int32_t)w - 0x10000;     /* already signed */
         else            p.batMa = (st & 0x08) ? -(int32_t)w : (int32_t)w;
     }
-    /* 0.4.4: UCPS stays 0 while charging, so take the port that has voltage.
+    /* 0.4.5: UCPS stays 0 while charging, so take the port that has voltage.
      * The port current does not follow the load (128 mA at 20 V under a 40 W
      * load), so it is not used for input power. */
     if (p.src == 0) p.src = p.mv[1] ? 2 : p.mv[0] ? 1 : 0;
@@ -699,7 +718,7 @@ void HuaweiSMCWMI::publishBatteryDetails()
     if (ecRead16(EC_DEV, &w)) dictSetNum(d, "design-mv", w);
     if (ecRead16(EC_SNM, &w)) dictSetNum(d, "serial", w);
     uint8_t out[48];
-    /* 0.4.4: manufacture date from Huawei's GBAI (SBS format); EC 0x88 was not it.
+    /* 0.4.5: manufacture date from Huawei's GBAI (SBS format); EC 0x88 was not it.
      * Shown only if it decodes to a plausible date. */
     if (wmiCall(0x02, 0x0C, 0x04, out, sizeof(out), "GBAIdate")) {
         uint32_t v = (uint32_t)out[1] | ((uint32_t)out[2] << 8);
@@ -947,12 +966,12 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
                 if (v) applyChargeLimit();
                 else if (changedLimit) restoreMacOSThresholds();
                 if (changedLimit) {
-                    /* 0.4.4: NVRAM writes are refused in the caller's context
+                    /* 0.4.5: NVRAM writes are refused in the caller's context
                      * (System Settings' pane loader isn't privileged): the
                      * tick saves it, running as the kernel. */
                     nvramPending = (int32_t)v;
                     setProperty("charge-limit-store", "saving");
-                    /* 0.4.4: tell the helper, so its fallback copy follows
+                    /* 0.4.5: tell the helper, so its fallback copy follows
                      * changes made from System Settings */
                     if (events) messageClients(kHWSMCMessageEvent, (void *)(uintptr_t)0xC001, 0);
                 }
@@ -973,7 +992,7 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
             } else ret = kIOReturnBadArgument;
         }
         if (d->getObject("HWSMC-ECDump")) {
-            /* 0.4.4: read-only dump of all 256 EC bytes, on request only */
+            /* 0.4.5: read-only dump of all 256 EC bytes, on request only */
             handled = true;
             uint8_t dump[256];
             for (unsigned i = 0; i < 256; i++)
@@ -983,7 +1002,7 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
         }
         if ((o = d->getObject("HWSMC-Refresh"))) {
             /* One-shot snapshot (works with Diagnostics off; publishDiagnostics()
-             * runs below because handled is set). 0.4.4: value 2 also reads the
+             * runs below because handled is set). 0.4.5: value 2 also reads the
              * battery details (3 WMI calls); value 1 only the EC values, for the
              * settings pane's 2 s refresh. */
             handled = true;
@@ -991,7 +1010,7 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
             if (!n || n->unsigned32BitValue() >= 2) publishBatteryDetails();
         }
         if ((o = d->getObject("HWSMC-HelperPID"))) {
-            /* 0.4.4: the helper announces itself; the settings pane shows its state */
+            /* 0.4.5: the helper announces itself; the settings pane shows its state */
             handled = true;
             OSNumber *n = OSDynamicCast(OSNumber, o);
             if (n) setProperty("helper-pid", (unsigned long long)n->unsigned32BitValue(), 32);
@@ -1050,7 +1069,7 @@ void HuaweiSMCWMI::setupSmcKeys()
         addKey(SMC_MAKE_IDENTIFIER('F', d, 'M', 'x'), vsmcPlugin.data,
                valueWithFp(fanMaxRpm[i], SmcKeyTypeFpe2, nullptr, SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
     }
-    /* 0.4: PPBR battery power in W (+ = drawn from the battery). 0.4.4: PDTR
+    /* 0.4: PPBR battery power in W (+ = drawn from the battery). 0.4.5: PDTR
      * and PSTR removed until a real charger input reading is found. */
     addKey(SMC_MAKE_IDENTIFIER('P','P','B','R'), vsmcPlugin.data, valueWithFlt(0, new HWPowerKey(0)));
     addKey(SMC_MAKE_IDENTIFIER('T','M','0','P'), vsmcPlugin.data,
@@ -1085,7 +1104,7 @@ void HuaweiSMCWMI::refreshSensors()
     if (ecRead(0x19, &b))      atomic_store_explicit(&gTempC[1], (int32_t)b, memory_order_relaxed);
     HWPower p;
     if (readPower(p)) {
-        /* 0.4.4: like a real Mac, only power drawn from the battery; 0 while charging */
+        /* 0.4.5: like a real Mac, only power drawn from the battery; 0 while charging */
         atomic_store_explicit(&gPowerMw[0], p.batMw < 0 ? -p.batMw : 0, memory_order_relaxed);
     }
     cntSensorRefresh++;
@@ -1130,7 +1149,7 @@ IOReturn HuaweiSMCWMI::setPerfMode(uint32_t on)
  * Rules (same as the CHLS v7.2 logic): stop 50..100, start = stop - 5,
  * stop 100 -> 95/100 (Huawei fixed-100 mode). Never 0/0: that switches the
  * EC to Huawei's smart mode (40/70). Writes start first, then stop, like SBTT. */
-/* 0.4.4: the optional charge limit is stored in an NVRAM variable of our own
+/* 0.4.5: the optional charge limit is stored in an NVRAM variable of our own
  * GUID, so it is applied from boot, before anyone logs in, and survives
  * restarts. If the firmware or OpenCore does not keep NVRAM, the helper still
  * re-applies its saved copy at login (fallback). */
@@ -1189,7 +1208,7 @@ void HuaweiSMCWMI::saveChargeLimitToNVRAM(uint32_t v)
     if (nv) nv->release();
 }
 
-/* 0.4.4: when the custom limit is turned off, put back what macOS wants
+/* 0.4.5: when the custom limit is turned off, put back what macOS wants
  * instead of leaving the EC at the custom thresholds: the VirtualSMC fork
  * publishes macOS's last request (SMCBatteryManager "ChargeLimit"
  * LastRequestLimit). A held limit L means L-5 / L, anything else 95/100 (the

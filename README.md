@@ -177,6 +177,8 @@ kext never writes the thresholds. While it is on:
   privileged), and turning the custom limit off puts back what macOS asks for
   (its last request through the VirtualSMC fork, or 95/100) instead of leaving
   the custom thresholds in the EC
+- 0.4.5: the kext also publishes the VirtualSMC fork's charge-limit state as
+  `macos-charge-limit`, for the settings pane (its sandbox can't read the fork)
 
 `charge-control` shows the active limit (0 = off), `charge-reapplied` how often
 it had to be put back.
