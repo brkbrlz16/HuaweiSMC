@@ -4,7 +4,7 @@ Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 
 
 It replaces **PWRBNotify**: the power-button code is included unchanged.
 
-## What 0.3.7 does
+## What 0.3.5 does
 
 | Feature | Where |
 |---|---|
@@ -30,18 +30,16 @@ It replaces **PWRBNotify**: the power-button code is included unchanged.
 
 ### How the Fn tap works
 
-**0.3.7 test:** after a Globe tap the EC can stay in hotkey mode even though
-the Fn-lock bit was put back, until an Fn+F-key combo is pressed. `hwsmc fnfix
-0|1|2|3` switches between ways of undoing the tap, live (not saved; `FnFix` in
-Info.plist sets the default): 0 = put the bit back at once (old), 1 = put it back
-500 ms later, 2 = leave the bit, flip FNMD (bit 0) instead, 3 = put it back, then
-flip FNMD and back. None of 0-3 fixed it (0.3.6 results).
+A lone Fn tap makes the EC flip its Fn-lock bit and sends nothing else. The kext checks that bit on the power button's existing 100 ms timer (no extra timer, no extra wakeups). When the bit flips, it puts it back and sends a Globe key press, so the LED goes off again.
 
-**0.3.7 test:** `hwsmc fnfix 4` sends Globe on a tap and writes nothing; `hwsmc
-fnbits 0..3` then sets bit 0 (FNMD) and bit 1 (FNLE) by hand, to map what the
-EC does in the state a tap leaves it in.
-
-A lone Fn tap makes the EC flip its Fn-lock bit and sends nothing else. The kext checks that bit on the power button's existing 100 ms timer (no extra timer, no extra wakeups). When the bit flips, it puts it back and sends a Globe key press. The F-row stays in the mode it had at boot.
+**Known limitation (tested in 0.3.6/0.3.7, not fixable):** the EC keeps its own
+internal Fn-lock state. After a lone Fn tap it is locked: Fn is ignored and the
+F-row acts as hotkeys whether Fn is held or not (F3 toggles the backlight,
+etc.). Writing the Fn bits back only changes the LED (FNLE, bit 1) or which way
+the lock goes (FNMD, bit 0); no write releases the lock. The first Fn+F-key
+combo does, after which everything is normal again. If that matters, set
+`GlobeKey` to `HuaweiKey`: Fn then stays Huawei's normal Fn-lock and Globe is
+Fn+F10.
 
 After sleep, if the EC changed the bit, the kext quietly restores it without sending Globe.
 
@@ -92,7 +90,7 @@ hwsmc status                 what the kext reports
 hwsmc kbdtimeout 0|5|10|15|30|60|300   backlight timeout in seconds (0 = never)
 hwsmc micled 0|1             mic LED
 hwsmc chargelimit off|50..100  kext-enforced charge limit (see below)
-hwsmc perf on|off|status       Huawei performance mode
+hwsmc perf on|off|status       Huawei performance mode (needs 20% battery)
 hwsmc mic                    toggle mic mute (same as Fn+F7)
 hwsmc airplane               toggle airplane mode (same as Fn+F9)
 ```
@@ -119,7 +117,7 @@ ioreg -r -c HuaweiSMCWMI -l -w0 | grep -vE 'IOReportLegend|DeviceUsagePairs'
 log show --last 10m --predicate 'eventMessage CONTAINS "HuaweiSMC"'
 ```
 
-In the `HuaweiSMCWMI` output, look for `ssdt-hwsmc = Yes`, `globe-mode`, `fan-left-rpm`, `charger-watts`, `temperatures-c`, `kbd-backlight-timeout` and the `events-*` counters.
+In the `HuaweiSMCWMI` output, look for `ec-direct = 1`, `globe-mode`, `fan-left-rpm`, `charger-watts`, `temperatures-c`, `kbd-backlight-timeout` and the `events-*` counters.
 
 ## How the kext talks to the EC
 
@@ -137,7 +135,8 @@ Wakes are taken from macOS power notifications. For 2 s after a wake, an
 Fn-lock change is put back quietly (no Globe key).
 
 `charge-start-pct` / `charge-stop-pct` show the charge thresholds the EC holds
-(set by macOS through SSDT-CHLS, or by Huawei PC Manager).
+(set by macOS through the VirtualSMC fork's CHLS key, by Huawei PC Manager, or
+by `hwsmc chargelimit` when charge control is on).
 
 ### Performance mode (0.3.3)
 
@@ -147,7 +146,7 @@ the APU power limit itself: 45 W balanced, 54 W performance. It only works on
 AC; on battery the firmware refuses (event 0x2A6, the helper shows a
 notification). If RyzenStatus also sets power limits, whichever writes last wins.
 
-Like PC Manager, the helper also requires at least 20% battery (0.3.7):
+Like PC Manager, the helper also requires at least 20% battery (0.3.5):
 `hwsmc perf on` refuses below that, and if Fn+P turns it on below 20% the daemon
 switches back to balanced and shows a notification. The firmware turns
 performance mode off on sleep and restart, as in Windows. Fn+P works natively.
