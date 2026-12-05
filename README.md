@@ -19,7 +19,7 @@ It replaces **PWRBNotify**: the power-button code is included unchanged.
 | Performance mode needs at least 20% battery, as in PC Manager | `hwsmc` helper |
 | Fan speeds and DDR / mainboard temperatures as SMC keys (Stats, iStat) | kext (VirtualSMC plugin) |
 | Fans, temperatures, charger watts, backlight, Fn-lock, charge thresholds in ioreg every 5 s | kext (`Diagnostics`) |
-| The same snapshot once on request (`HWSMC-Refresh`), used by the helper, so it works with `Diagnostics` off | kext |
+| The same snapshot once on request (`HWSMC-Refresh`: 1 = EC values, 2 = also battery details), used by the helper and the settings pane, so it works with `Diagnostics` off | kext |
 | Battery power as SMC key `PPBR` (Stats, iStat), from the EC's battery voltage and current (0.4) | kext (VirtualSMC plugin) |
 | Which USB-C port (upper / lower) the charger is on, and its voltage (`power` in `hwsmc status`) (0.4.1) | kext |
 | `hwsmc ecdump`: read-only dump of all 256 EC registers (0.4.1) | kext + `hwsmc` |
@@ -95,26 +95,15 @@ The kext now needs **Lilu** and **VirtualSMC** loaded before it (OpenCore
 
 With `HuaweiKey` or `Off`, the Fn-lock bit is never read every tick (it is only written when the macOS setting changes and once after wake).
 
-## The `hwsmc` helper
+## Helper, settings pane and installer
 
-A small command-line program that also runs as a LaunchAgent. It has no window and does not poll: it waits for kext events and CoreAudio change notifications.
-
-Install: `bash helper/install-helper.sh` (copies `hwsmc` to `/usr/local/bin` and loads the LaunchAgent). Remove: `bash helper/uninstall-helper.sh`. Log: `~/Library/Logs/hwsmc.log`.
-
-```
-hwsmc status                 what the kext reports
-hwsmc kbdtimeout 0|5|10|15|30|60|300   backlight timeout in seconds (0 = never)
-hwsmc micled 0|1             mic LED
-hwsmc chargelimit off|50..100  kext-enforced charge limit (see below)
-hwsmc perf on|off|status       Huawei performance mode (needs 20% battery)
-hwsmc fnpriority functions|hotkeys|status   Fn key priority, shared with Windows
-hwsmc mic                    toggle mic mute (same as Fn+F7)
-hwsmc airplane               toggle airplane mode (same as Fn+F9)
-```
+Since 0.4.3 the `hwsmc` helper lives in the **HuaweiSMCGUI** project, together
+with the System Settings pane. Both are installed by its `HuaweiSMC.pkg`
+installer. This repo builds only the kext (it goes to your EFI).
 
 ## Build
 
-Push to GitHub. The workflow builds on `macos-26-intel` with [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) and the [Lilu](https://github.com/acidanthera/Lilu) / [VirtualSMC](https://github.com/acidanthera/VirtualSMC) SDK headers, and uploads `HuaweiSMC.zip` (kext and the `helper` folder).
+Push to GitHub. The workflow builds on `macos-26-intel` with [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) and the [Lilu](https://github.com/acidanthera/Lilu) / [VirtualSMC](https://github.com/acidanthera/VirtualSMC) SDK headers, and uploads `HuaweiSMC.zip` (the kext).
 
 ## Install
 
@@ -178,7 +167,11 @@ kext never writes the thresholds. While it is on:
   CHLS path writes at every boot), so **macOS's charge limit setting is ignored**
 - start = stop - 5; 100 means 95/100 (Huawei fixed-full mode)
 - it never writes 0/0, which would switch the EC to Huawei's smart mode (40/70)
-- the helper remembers the setting and sends it again at each login
+- 0.4.3: the kext stores it in an NVRAM variable
+  (`8C3F5E2A-4B1D-4E7A-9F60-48574D534D43:hwsmc-charge-limit`) and applies it
+  from boot, before login, so it survives sleep and restarts. `charge-limit-store`
+  shows whether that worked. If NVRAM isn't kept by the firmware / OpenCore,
+  the helper still re-applies its own copy at each login (fallback)
 
 `charge-control` shows the active limit (0 = off), `charge-reapplied` how often
 it had to be put back.
@@ -202,3 +195,4 @@ Machine-specific: GPIO address, EC fields and WMI event codes come from this lap
 - Apple – IOKit and IOHID
 - Linux `huawei-wmi` driver – reference for the Huawei WMI interface
 - Built with Claude (Anthropic) as AI contributor
+
