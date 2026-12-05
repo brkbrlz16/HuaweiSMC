@@ -441,7 +441,7 @@ func status() {
                 "events-total", "event-last", "events-micmute", "events-airplane", "events-huaweikey",
                 "events-slowcharger", "controls-applied",
                 "wakes", "seconds-since-wake", "ec-direct", "ec-path", "ec-found-after-tries", "wake-notifier", "probe-raw-04", "mic-led-ec",
-                "charge-start-pct", "charge-stop-pct", "charge-control", "charge-reapplied", "perf-mode",
+                "charge-start-pct", "charge-stop-pct", "charge-control", "charge-reapplied", "perf-mode", "fn-fix",
                 "smc-keys", "smc-handler", "smc-submitted", "smc-submit-ret", "acpi-calls"]
     for k in keys {
         if let v = getProp(svc, k) { print("\(k): \(v)") }
@@ -456,6 +456,7 @@ func usage() -> Never {
            hwsmc micled 0|1
            hwsmc chargelimit off|50..100
            hwsmc perf on|off|status
+           hwsmc fnfix 0|1|2|3   (test: how a Fn tap is undone)
            hwsmc mic
            hwsmc airplane
            hwsmc daemon
@@ -512,6 +513,11 @@ case "perf":
         print(v == 1 ? "performance (up to 54 W on AC)" : v == 0 ? "balanced (up to 45 W)" : "unknown")
     default: usage()
     }
+case "fnfix":
+    // 0.3.6 experiment: how a Fn tap (Globe) is undone in the EC. Not saved:
+    // a restart goes back to the Info.plist value (FnFix, default 0).
+    guard args.count == 3, let m = Int(args[2]), (0...3).contains(m) else { usage() }
+    exit(setProp("HWSMC-FnFix", m) ? 0 : 1)
 case "mic":
     toggleMic()
 case "airplane":

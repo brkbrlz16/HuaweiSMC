@@ -81,7 +81,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.3.5"
+#define HWSMC_VERSION "0.3.6"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -182,7 +182,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.3.5"),
+        parseModuleVersion("0.3.6"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -215,6 +215,16 @@ class HuaweiSMCWMI : public IOHIDEventService {
 
     /* Fn-lock tracking */
     int32_t  fnDesired = -1;          /* the state we keep the EC in */
+    /* 0.3.6 experiment: how a Fn tap is undone (HWSMC-FnFix / "FnFix").
+     *   0 restore FNLE at once (0.1-0.3.5)
+     *   1 restore FNLE 500 ms later (EC may still be busy with the tap)
+     *   2 leave FNLE, flip FNMD instead (LED then follows each tap)
+     *   3 restore FNLE at once, then flip FNMD and back (nudge the EC) */
+    uint32_t fnFix = 0;
+    uint32_t fnPendingTicks = 0;
+    uint8_t  fnPendingAction = 0;
+    uint32_t fnmdSaved = 0;           /* FNMD to restore (modes 2 and 3) */
+    int32_t  fnleBase = -1;           /* mode 2: FNLE as last seen */
     volatile bool wakePending = false;
     volatile bool wakeEarly = false;
     uint32_t wakeGraceTicks = 0;
@@ -235,6 +245,9 @@ class HuaweiSMCWMI : public IOHIDEventService {
     bool ecRead16(uint8_t off, uint32_t *v);
     bool fnGet(uint32_t *state);
     bool fnSet(uint32_t state);
+    bool fnmdGet(uint32_t *state);
+    bool fnmdSet(uint32_t state);
+    void setFnFix(uint32_t m);
     bool findEC();
     void sendGlobe();
     void publishIdentity();
@@ -388,6 +401,39 @@ bool HuaweiSMCWMI::fnSet(uint32_t state)
     uint8_t nb = state ? (uint8_t)(b | 0x02) : (uint8_t)(b & ~0x02);
     if (nb == b) return true;
     return ecWrite(EC_FNLOCK, nb);
+}
+
+bool HuaweiSMCWMI::fnmdGet(uint32_t *state)
+{
+    uint8_t b;
+    if (!ecRead(EC_FNLOCK, &b)) return false;
+    *state = b & 1;
+    return true;
+}
+
+bool HuaweiSMCWMI::fnmdSet(uint32_t state)
+{
+    uint8_t b;
+    if (!ecRead(EC_FNLOCK, &b)) return false;
+    uint8_t nb = state ? (uint8_t)(b | 0x01) : (uint8_t)(b & ~0x01);
+    if (nb == b) return true;
+    return ecWrite(EC_FNLOCK, nb);
+}
+
+/* Switch the Fn-tap undo method; leave the EC as it was before the experiment. */
+void HuaweiSMCWMI::setFnFix(uint32_t m)
+{
+    if (fnFix == 2 || fnPendingAction == 3) fnmdSet(fnmdSaved);
+    fnPendingTicks = 0;
+    fnPendingAction = 0;
+    if (fnDesired >= 0) fnSet((uint32_t)fnDesired);
+    if (m == 2) {
+        uint32_t v = 0;
+        if (fnmdGet(&v)) fnmdSaved = v;
+        fnleBase = fnDesired;
+    }
+    fnFix = m;
+    setProperty("fn-fix", (unsigned long long)m, 32);
 }
 
 void HuaweiSMCWMI::record(const char *name, int32_t arg, IOReturn r, uint32_t v)
@@ -626,6 +672,7 @@ void HuaweiSMCWMI::sharedTick()
             if (want != fnDesired) {
                 fnDesired = want;
                 fnSet((uint32_t)fnDesired);               /* write now, so FnTap won't see a "tap" */
+                fnleBase = fnDesired;
                 cntSyncApply++;
             }
             changed = true;
@@ -639,19 +686,53 @@ void HuaweiSMCWMI::sharedTick()
     }
 
     /* 2. Fn tap = Globe: watch the Fn-lock bit and put it back. */
-    if (mode == kGlobeFnTap) {
+    if (mode == kGlobeFnTap && fnPendingTicks) {
+        /* a delayed step of the 0.3.6 experiment; no tap detection meanwhile */
+        if (--fnPendingTicks == 0) {
+            if (fnPendingAction == 1) fnSet((uint32_t)fnDesired);
+            else if (fnPendingAction == 3) fnmdSet(fnmdSaved);
+            fnPendingAction = 0;
+        }
+    } else if (mode == kGlobeFnTap) {
         uint32_t fn = 0xFF;
         if (fnGet(&fn)) {
             if (fnDesired < 0) {
                 fnDesired = (int32_t)fn;              /* adopt the boot state */
+                fnleBase = fnDesired;
                 changed = true;
+            } else if (fnFix == 2) {
+                if ((int32_t)fn != fnleBase) {
+                    fnleBase = (int32_t)fn;
+                    if (resumed) {
+                        cntFnResync++;
+                    } else {
+                        uint32_t m = 0;
+                        if (fnmdGet(&m)) fnmdSet(m ^ 1);   /* cancel the tap's effect */
+                        cntFnFix++;
+                        sendGlobe();
+                    }
+                    changed = true;
+                }
             } else if ((int32_t)fn != fnDesired) {
-                fnSet((uint32_t)fnDesired);
                 if (resumed) {
+                    fnSet((uint32_t)fnDesired);
                     cntFnResync++;                    /* EC changed it over sleep: no Globe */
                 } else {
                     cntFnFix++;
                     sendGlobe();                      /* a lone Fn tap */
+                    if (fnFix == 1) {
+                        fnPendingAction = 1;
+                        fnPendingTicks = 5;           /* 500 ms */
+                    } else {
+                        fnSet((uint32_t)fnDesired);
+                        uint32_t m = 0;
+                        if (fnFix == 3 && fnmdGet(&m)) {
+                            fnmdSaved = m;
+                            fnmdSet(m ^ 1);
+                            fnPendingAction = 3;
+                            fnPendingTicks = 2;       /* flip back 200 ms later */
+                        }
+                    }
                 }
                 changed = true;
             }
@@ -718,6 +799,14 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
                 chgStop = v;
                 setProperty("charge-control", (unsigned long long)v, 32);
                 applyChargeLimit();
+                cntCtl++;
+            } else ret = kIOReturnBadArgument;
+        }
+        if ((o = d->getObject("HWSMC-FnFix"))) {
+            handled = true;
+            OSNumber *n = OSDynamicCast(OSNumber, o);
+            if (n && n->unsigned32BitValue() <= 3) {
+                setFnFix(n->unsigned32BitValue());
                 cntCtl++;
             } else ret = kIOReturnBadArgument;
         }
@@ -904,6 +993,9 @@ bool HuaweiSMCWMI::start(IOService *provider)
     }
     diagnostics = boolProp("Diagnostics", true);
     fnSync      = boolProp("FnLockSync", true);
+    if (OSNumber *ff = OSDynamicCast(OSNumber, getProperty("FnFix")))
+        if (ff->unsigned32BitValue() <= 3) fnFix = ff->unsigned32BitValue();
+    setProperty("fn-fix", (unsigned long long)fnFix, 32);
     controls    = boolProp("Controls", true);
     events      = boolProp("Events", true);
     smcEnabled  = boolProp("SMCKeys", true);
