@@ -172,6 +172,11 @@ kext never writes the thresholds. While it is on:
   from boot, before login, so it survives sleep and restarts. `charge-limit-store`
   shows whether that worked. If NVRAM isn't kept by the firmware / OpenCore,
   the helper still re-applies its own copy at each login (fallback)
+- 0.4.4: the NVRAM write happens on the kext's own timer (a write made directly
+  from System Settings' request was refused: the pane's process isn't
+  privileged), and turning the custom limit off puts back what macOS asks for
+  (its last request through the VirtualSMC fork, or 95/100) instead of leaving
+  the custom thresholds in the EC
 
 `charge-control` shows the active limit (0 = off), `charge-reapplied` how often
 it had to be put back.
