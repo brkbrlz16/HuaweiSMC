@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.3</string>
+	<string>0.3.4</string>
 	<key>CFBundleVersion</key>
-	<string>0.3.3</string>
+	<string>0.3.4</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>PowerButton</key>
@@ -61,8 +61,10 @@
 			<true/>
 			<key>SMCKeys</key>
 			<true/>
-			<key>FanMaxRPM</key>
-			<integer>4000</integer>
+			<key>FanMaxRPMLeft</key>
+			<integer>4500</integer>
+			<key>FanMaxRPMRight</key>
+			<integer>4400</integer>
 		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>

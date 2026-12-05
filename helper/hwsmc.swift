@@ -239,8 +239,26 @@ func toggleAirplane() {
 
 // MARK: - Daemon
 
+/// Some events arrive twice (the firmware's STUB method and the EC both announce
+/// a performance mode change) or repeatedly (a charger renegotiating). Suppress
+/// repeats of the same code within a short window.
+var lastEventTime: [UInt32: Date] = [:]
+func isRepeat(_ code: UInt32) -> Bool {
+    let window: TimeInterval
+    switch code {
+    case EV_PERF_ON, EV_PERF_OFF, EV_PERF_REFUSED: window = 3
+    case EV_SLOWCHG: window = 30
+    default: return false
+    }
+    let now = Date()
+    if let last = lastEventTime[code], now.timeIntervalSince(last) < window { return true }
+    lastEventTime[code] = now
+    return false
+}
+
 func handleEvent(_ code: UInt32) {
     hlog(String(format: "event 0x%x", code))
+    if isRepeat(code) { hlog("  (repeat, ignored)"); return }
     switch code {
     case EV_MICMUTE:  toggleMic()
     case EV_AIRPLANE: toggleAirplane()
@@ -327,7 +345,7 @@ func status() {
                 "events-total", "event-last", "events-micmute", "events-airplane", "events-huaweikey",
                 "events-slowcharger", "controls-applied",
                 "wakes", "seconds-since-wake", "ec-direct", "ec-path", "ec-found-after-tries", "wake-notifier", "probe-raw-04", "mic-led-ec",
-                "charge-start-pct", "charge-stop-pct", "charge-control", "charge-reapplied", "perf-mode",
+                "charge-start-pct", "charge-stop-pct", "charge-control", "charge-reapplied", "perf-mode", "ec-fwmd", "ec-cwmd",
                 "smc-keys", "smc-handler", "smc-submitted", "smc-submit-ret", "acpi-calls"]
     for k in keys {
         if let v = getProp(svc, k) { print("\(k): \(v)") }

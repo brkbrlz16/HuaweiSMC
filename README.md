@@ -4,7 +4,7 @@ Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 
 
 It replaces **PWRBNotify**: the power-button code is included unchanged.
 
-## What 0.3.3 does
+## What 0.3.4 does
 
 | Feature | Where |
 |---|---|
@@ -38,7 +38,7 @@ After sleep, if the EC changed the bit, the kext quietly restores it without sen
 | `FNum` | ui8 | 2 |
 | `F0Ac`, `F1Ac` | fpe2 | left / right fan rpm |
 | `F0Mn`, `F1Mn` | fpe2 | 0 (the fans can stop) |
-| `F0Mx`, `F1Mx` | fpe2 | `FanMaxRPM` (default 4000) |
+| `F0Mx`, `F1Mx` | fpe2 | `FanMaxRPMLeft` / `FanMaxRPMRight` (default 4500 / 4400, measured in performance mode) |
 | `TM0P` | sp78 | DDR temperature (EC 0x17) |
 | `Tm0P` | sp78 | mainboard temperature (EC 0x19) |
 
@@ -63,7 +63,7 @@ The kext now needs **Lilu** and **VirtualSMC** loaded before it (OpenCore
 | `Controls` | `true` / `false` (accept settings from `hwsmc`) | `true` |
 | `Events` | `true` / `false` (send events to the helper) | `true` |
 | `SMCKeys` | `true` / `false` (VirtualSMC plugin) | `true` |
-| `FanMaxRPM` | 1000-10000 (reported fan maximum) | `4000` |
+| `FanMaxRPMLeft`, `FanMaxRPMRight` | 1000-10000 (reported fan maximum; `FanMaxRPM` sets both) | `4500`, `4400` |
 
 With `HuaweiKey` or `Off`, the Fn-lock bit is never read every tick (it is only written when the macOS setting changes and once after wake).
 

@@ -80,7 +80,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.3.3"
+#define HWSMC_VERSION "0.3.4"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -181,13 +181,13 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.3.3"),
+        parseModuleVersion("0.3.4"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
     bool smcEnabled = true;
     bool smcSubmitted = false;
-    uint32_t fanMaxRpm = 4000;
+    uint32_t fanMaxRpm[2] = { 4500, 4400 };   /* measured: ~4480 / ~4320 in performance mode */
     uint32_t cntSensorRefresh = 0;
     void setupSmcKeys();
     void refreshSensors();
@@ -501,6 +501,9 @@ void HuaweiSMCWMI::publishDiagnostics()
     if (ecRead(EC_SCRS, &b))   setProperty("charge-start-pct", (unsigned long long)b, 32);
     if (ecRead(EC_TCRS, &b))   setProperty("charge-stop-pct",  (unsigned long long)b, 32);
     if (ecRead(EC_OKTS, &b))   setProperty("perf-mode", (unsigned long long)b, 32);
+    /* Investigation: fan mode bytes PC Manager may set alongside performance mode */
+    if (ecRead(0x62, &b))      setProperty("ec-fwmd", (unsigned long long)b, 32);
+    if (ecRead(0x64, &b))      setProperty("ec-cwmd", (unsigned long long)b, 32);
 
     static const struct { const char *name; uint8_t off; } temps[9] = {
         { "cpu", 0x10 }, { "typec1", 0x12 }, { "tcnc", 0x13 }, { "tcgn", 0x15 }, { "tcvn", 0x16 },
@@ -754,7 +757,7 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
  *   FNum  ui8   2
  *   F0Ac  fpe2  left fan rpm     F1Ac  fpe2  right fan rpm
  *   F0Mn  fpe2  0                F1Mn  fpe2  0      (the fans can stop)
- *   F0Mx  fpe2  FanMaxRPM        F1Mx  fpe2  FanMaxRPM
+ *   F0Mx  fpe2  FanMaxRPMLeft    F1Mx  fpe2  FanMaxRPMRight
  *   TM0P  sp78  DDR (EC 0x17)    Tm0P  sp78  mainboard (EC 0x19)
  * CPU (TC*), battery (TB*) and GPU temperatures are left to the plugins
  * that already publish them (AMDRyzenCPUPowerManagement, SMCBatteryManager,
@@ -771,7 +774,7 @@ void HuaweiSMCWMI::setupSmcKeys()
         addKey(SMC_MAKE_IDENTIFIER('F', d, 'M', 'n'), vsmcPlugin.data,
                valueWithFp(0, SmcKeyTypeFpe2, nullptr, SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
         addKey(SMC_MAKE_IDENTIFIER('F', d, 'M', 'x'), vsmcPlugin.data,
-               valueWithFp(fanMaxRpm, SmcKeyTypeFpe2, nullptr, SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
+               valueWithFp(fanMaxRpm[i], SmcKeyTypeFpe2, nullptr, SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
     }
     addKey(SMC_MAKE_IDENTIFIER('T','M','0','P'), vsmcPlugin.data,
            valueWithSp(0, SmcKeyTypeSp78, new HWTempKey(0)));
@@ -900,9 +903,15 @@ bool HuaweiSMCWMI::start(IOService *provider)
     controls    = boolProp("Controls", true);
     events      = boolProp("Events", true);
     smcEnabled  = boolProp("SMCKeys", true);
-    OSNumber *fm = OSDynamicCast(OSNumber, getProperty("FanMaxRPM"));
-    if (fm && fm->unsigned32BitValue() >= 1000 && fm->unsigned32BitValue() <= 10000)
-        fanMaxRpm = fm->unsigned32BitValue();
+    /* FanMaxRPMLeft / FanMaxRPMRight, or FanMaxRPM for both */
+    static const char *fanKeys[2] = { "FanMaxRPMLeft", "FanMaxRPMRight" };
+    OSNumber *both = OSDynamicCast(OSNumber, getProperty("FanMaxRPM"));
+    for (int i = 0; i < 2; i++) {
+        OSNumber *fm = OSDynamicCast(OSNumber, getProperty(fanKeys[i]));
+        if (!fm) fm = both;
+        if (fm && fm->unsigned32BitValue() >= 1000 && fm->unsigned32BitValue() <= 10000)
+            fanMaxRpm[i] = fm->unsigned32BitValue();
+    }
 
     /* EC0 sits under PCI0/LPC0 and is usually registered after us, so it is
      * looked up again on the tick until found (0.2.4). */
