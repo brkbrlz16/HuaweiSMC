@@ -75,13 +75,33 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define EC_KBBL     0xE9   /* backlight level 0/1/2 (status only) */
 #define EC_SCRS     0xB0   /* charge start threshold % */
 #define EC_TCRS     0xB1   /* charge stop threshold % */
+/* 0.4: power, power limits, battery details (offsets from the DSDT EC0 field map) */
+#define EC_STATUS   0x50   /* bit 0 ACIN, bit 3 DCHG (discharging) */
+#define EC_CSPL     0x32   /* STAPM limit the EC asks for (W) */
+#define EC_SPPT     0x33   /* slow PPT (W) */
+#define EC_FPPT     0x34   /* fast PPT (W) */
+#define EC_THST     0x36   /* thermal state used by the limit routines */
+#define EC_SNM      0x82   /* 16-bit battery serial */
+#define EC_DEC      0x84   /* 16-bit design capacity (mAh) */
+#define EC_DEV      0x86   /* 16-bit design voltage (mV) */
+#define EC_BME      0x88   /* 16-bit manufacture date (SBS format) */
+#define EC_BTC      0x8C   /* 16-bit battery current (mA) */
+#define EC_BTV      0x8E   /* 16-bit battery voltage (mV) */
+#define EC_CAP      0x94   /* 16-bit remaining capacity (mAh) */
+#define EC_FCC      0x96   /* 16-bit full charge capacity (mAh) */
+#define EC_BCT      0x9C   /* 16-bit cycle count */
+#define EC_UCPS     0xCF   /* USB-C power source: 0 none, 1 port 1, 2 port 2 */
+#define EC_U0VV     0xD0   /* 16-bit port 1 voltage (mV) */
+#define EC_U1VV     0xD2   /* 16-bit port 2 voltage (mV) */
+#define EC_U0CV     0xD4   /* 16-bit port 1 current (mA) */
+#define EC_U1CV     0xD6   /* 16-bit port 2 current (mA) */
 #define EC_OKTS     0x63   /* Huawei performance mode: 0 balanced (45 W), 1 performance (54 W, AC only) */
 
 #ifndef kIOACPIMessageDeviceNotification
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.3.5"
+#define HWSMC_VERSION "0.4.0"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -126,6 +146,7 @@ struct CallStat {
 static _Atomic(uint32_t) gFanRpm[2];
 static _Atomic(int32_t)  gTempC[2];          /* 0 = DDR (TM0P), 1 = mainboard (Tm0P) */
 static _Atomic(uint64_t) gLastSmcRead;       /* uptime of the last SMC read */
+static _Atomic(int32_t)  gPowerMw[3];        /* 0.4: 0 PDTR (in), 1 PPBR (battery), 2 PSTR (system) */
 
 static inline void markSmcRead()
 {
@@ -160,6 +181,30 @@ public:
     explicit HWTempKey(uint8_t i) : index(i) {}
 };
 
+/* 0.4: power keys, 'flt ' in watts like on real MacBooks */
+class HWPowerKey : public VirtualSMCValue {
+    uint8_t index;
+protected:
+    SMC_RESULT readAccess() override {
+        markSmcRead();
+        int32_t mw = atomic_load_explicit(&gPowerMw[index], memory_order_relaxed);
+        *reinterpret_cast<uint32_t *>(data) = VirtualSMCAPI::encodeFlt((float)mw / 1000.0f);
+        return SmcSuccess;
+    }
+public:
+    explicit HWPowerKey(uint8_t i) : index(i) {}
+};
+
+/* 0.4: one power reading from the EC (the same values Huawei's GPCI/GCVA use) */
+struct HWPower {
+    uint8_t  src = 0;                 /* UCPS: 0 none, 1 port 1, 2 port 2 */
+    uint32_t mv[2] = {0, 0}, ma[2] = {0, 0};
+    uint32_t batMv = 0;
+    int32_t  batMa = 0;               /* + charging, - discharging */
+    int32_t  inMw = 0, batMw = 0, sysMw = 0;
+    bool     ok = false;
+};
+
 static uint64_t nowNs()
 {
     uint64_t t;
@@ -182,7 +227,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.3.5"),
+        parseModuleVersion("0.4.0"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -192,6 +237,10 @@ class HuaweiSMCWMI : public IOHIDEventService {
     uint32_t cntSensorRefresh = 0;
     void setupSmcKeys();
     void refreshSensors();
+    bool readPower(HWPower &p);
+    void publishPower();
+    void publishBatteryDetails();
+    bool wmiCall(uint8_t mfid, uint8_t sfid, uint8_t arg, uint8_t *out, uint32_t outLen, const char *tag);
     static bool vsmcHandler(void *target, void *refCon, IOService *vsmc, IONotifier *notifier);
     uint32_t cntChgApply = 0;
     void applyChargeLimit();
@@ -490,7 +539,9 @@ void HuaweiSMCWMI::publishDiagnostics()
     uint8_t b;
     uint32_t w;
     if (ecRead(EC_FNLOCK, &b)) { setProperty("fnlock-state", (unsigned long long)((b >> 1) & 1), 32);
-                                 setProperty("probe-raw-04", (unsigned long long)b, 32); }
+                                 setProperty("probe-raw-04", (unsigned long long)b, 32);
+                                 /* 0.4: FNMD = PC Manager's Fn key priority, shared with Windows */
+                                 setProperty("fn-priority", (b & 1) ? "functions" : "hotkeys"); }
     if (ecRead(EC_ACPW, &b))   setProperty("charger-watts", (unsigned long long)b, 32);
     if (ecRead16(EC_LFSV, &w)) setProperty("fan-left-rpm",  (unsigned long long)w, 32);
     if (ecRead16(EC_RFSV, &w)) setProperty("fan-right-rpm", (unsigned long long)w, 32);
@@ -515,7 +566,162 @@ void HuaweiSMCWMI::publishDiagnostics()
     }
     if (t) { setProperty("temperatures-c", t); t->release(); }
 
+    publishPower();
     publishCallStats();
+}
+
+/* 0.4: input / battery / system power. Input = V x I of the USB-C port the
+ * EC reports as the power source; battery = V x I, sign from the EC's
+ * discharging bit; system = input - power into the battery. */
+bool HuaweiSMCWMI::readPower(HWPower &p)
+{
+    uint8_t b, st = 0;
+    uint32_t w;
+    if (!ecRead(EC_UCPS, &b)) return false;
+    p.src = b;
+    if (ecRead16(EC_U0VV, &w)) p.mv[0] = w;
+    if (ecRead16(EC_U1VV, &w)) p.mv[1] = w;
+    if (ecRead16(EC_U0CV, &w)) p.ma[0] = w;
+    if (ecRead16(EC_U1CV, &w)) p.ma[1] = w;
+    if (ecRead16(EC_BTV, &w))  p.batMv = w;
+    ecRead(EC_STATUS, &st);
+    if (ecRead16(EC_BTC, &w)) {
+        if (w & 0x8000) p.batMa = (int32_t)w - 0x10000;     /* already signed */
+        else            p.batMa = (st & 0x08) ? -(int32_t)w : (int32_t)w;
+    }
+    if (p.src == 1 || p.src == 2)
+        p.inMw = (int32_t)((uint64_t)p.mv[p.src - 1] * p.ma[p.src - 1] / 1000);
+    p.batMw = (int32_t)((int64_t)p.batMv * p.batMa / 1000);
+    p.sysMw = p.inMw - p.batMw;
+    if (p.sysMw < 0) p.sysMw = 0;
+    p.ok = true;
+    return true;
+}
+
+static void dictSetNum(OSDictionary *d, const char *k, long long v)
+{
+    OSNumber *n = OSNumber::withNumber((unsigned long long)v, 64);
+    if (n) { d->setObject(k, n); n->release(); }
+}
+
+static void dictSetStr(OSDictionary *d, const char *k, const char *v)
+{
+    OSString *s = OSString::withCString(v);
+    if (s) { d->setObject(k, s); s->release(); }
+}
+
+void HuaweiSMCWMI::publishPower()
+{
+    HWPower p;
+    if (readPower(p)) {
+        OSDictionary *d = OSDictionary::withCapacity(10);
+        if (d) {
+            dictSetStr(d, "source", p.src == 1 ? "USB-C 1" : p.src == 2 ? "USB-C 2" : "none");
+            dictSetNum(d, "usbc1-mv", p.mv[0]);
+            dictSetNum(d, "usbc1-ma", p.ma[0]);
+            dictSetNum(d, "usbc2-mv", p.mv[1]);
+            dictSetNum(d, "usbc2-ma", p.ma[1]);
+            dictSetNum(d, "input-mw", p.inMw);
+            dictSetNum(d, "battery-mw", p.batMw);          /* + charging, - discharging */
+            dictSetNum(d, "system-mw", p.sysMw);
+            dictSetNum(d, "battery-mv", p.batMv);
+            dictSetNum(d, "battery-ma", p.batMa);
+            setProperty("power", d);
+            d->release();
+        }
+    }
+    uint8_t b;
+    OSDictionary *l = OSDictionary::withCapacity(4);
+    if (l) {
+        if (ecRead(EC_CSPL, &b)) dictSetNum(l, "stapm", b);
+        if (ecRead(EC_SPPT, &b)) dictSetNum(l, "slow", b);
+        if (ecRead(EC_FPPT, &b)) dictSetNum(l, "fast", b);
+        if (ecRead(EC_THST, &b)) dictSetNum(l, "thermal-state", b);
+        setProperty("fw-power-limits-w", l);
+        l->release();
+    }
+}
+
+/* 0.4: WME1 call with Buffer { MFID, SFID, arg }; copies the returned buffer. */
+bool HuaweiSMCWMI::wmiCall(uint8_t mfid, uint8_t sfid, uint8_t arg, uint8_t *out, uint32_t outLen, const char *tag)
+{
+    uint8_t buf[8] = { mfid, sfid, arg, 0, 0, 0, 0, 0 };
+    OSNumber *a0 = OSNumber::withNumber(0ULL, 32);
+    OSNumber *a1 = OSNumber::withNumber(0ULL, 32);
+    OSData   *a2 = OSData::withBytes(buf, sizeof(buf));
+    IOReturn r = kIOReturnNoMemory;
+    bool ok = false;
+    uint32_t stat = 0xFFFFFFFF;
+    if (a0 && a1 && a2 && dev) {
+        OSObject *params[3] = { a0, a1, a2 };
+        OSObject *res = nullptr;
+        r = dev->evaluateObject("WME1", &res, params, 3);
+        OSArray *pkg = OSDynamicCast(OSArray, res);
+        OSData *data = pkg && pkg->getCount() >= 2 ? OSDynamicCast(OSData, pkg->getObject(1)) : nullptr;
+        if (data && data->getLength() >= 1) {
+            const uint8_t *src = (const uint8_t *)data->getBytesNoCopy();
+            stat = src[0];
+            uint32_t n = data->getLength() < outLen ? data->getLength() : outLen;
+            bzero(out, outLen);
+            memcpy(out, src, n);
+            ok = (stat == 0);
+        }
+        if (res) res->release();
+    }
+    if (a0) a0->release();
+    if (a1) a1->release();
+    if (a2) a2->release();
+    record(tag, -1, r, stat);
+    return ok;
+}
+
+/* 0.4: battery details. Basic values from the EC; cell voltages, state of
+ * health and the name through Huawei's GBAI (WMI 2/0x0C), as PC Manager reads
+ * them. Only on request (HWSMC-Refresh), never on a timer. */
+void HuaweiSMCWMI::publishBatteryDetails()
+{
+    OSDictionary *d = OSDictionary::withCapacity(16);
+    if (!d) return;
+    uint32_t w;
+    uint32_t design = 0, full = 0;
+    if (ecRead16(EC_DEC, &w)) { design = w; dictSetNum(d, "design-mah", w); }
+    if (ecRead16(EC_FCC, &w)) { full = w;   dictSetNum(d, "full-charge-mah", w); }
+    if (ecRead16(EC_CAP, &w)) dictSetNum(d, "remaining-mah", w);
+    if (design && full) dictSetNum(d, "health-pct", (long long)full * 100 / design);
+    if (ecRead16(EC_BCT, &w)) dictSetNum(d, "cycles", w);
+    if (ecRead16(EC_DEV, &w)) dictSetNum(d, "design-mv", w);
+    if (ecRead16(EC_SNM, &w)) dictSetNum(d, "serial", w);
+    if (ecRead16(EC_BME, &w) && w) {
+        char date[16];
+        snprintf(date, sizeof(date), "%04u-%02u-%02u", 1980 + (w >> 9), (w >> 5) & 0x0F, w & 0x1F);
+        dictSetStr(d, "manufactured", date);
+    }
+
+    uint8_t out[48];
+    if (wmiCall(0x02, 0x0C, 0x0A, out, sizeof(out), "GBAIcells")) {
+        OSArray *cells = OSArray::withCapacity(4);
+        for (unsigned i = 0; cells && i < 4; i++) {
+            uint32_t mv = (uint32_t)out[1 + 2 * i] | ((uint32_t)out[2 + 2 * i] << 8);
+            OSNumber *n = OSNumber::withNumber((unsigned long long)mv, 32);
+            if (n) { cells->setObject(n); n->release(); }
+        }
+        if (cells) { d->setObject("cells-mv", cells); cells->release(); }
+    }
+    if (wmiCall(0x02, 0x0C, 0x0B, out, sizeof(out), "GBAIsoh"))
+        dictSetNum(d, "health-fw", (uint32_t)out[1] | ((uint32_t)out[2] << 8));
+    if (wmiCall(0x02, 0x0C, 0x06, out, sizeof(out), "GBAIname")) {
+        char name[33];
+        unsigned n = 0;
+        for (unsigned i = 0; i < 32; i++) {
+            uint8_t c = out[1 + i];
+            if (!c) break;
+            if (c >= 0x20 && c < 0x7F) name[n++] = (char)c;
+        }
+        name[n] = 0;
+        if (n) dictSetStr(d, "name", name);
+    }
+    setProperty("battery-details", d);
+    d->release();
 }
 
 void HuaweiSMCWMI::sendGlobe()
@@ -721,11 +927,25 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
                 cntCtl++;
             } else ret = kIOReturnBadArgument;
         }
+        if ((o = d->getObject("HWSMC-FnPriority"))) {
+            /* 0.4: PC Manager's "Prioritise functions / hotkeys" (FNMD, EC 0x04
+             * bit 0), through Huawei's own SFRS (WMI 4/7: 1 hotkeys, 2 functions).
+             * The EC keeps it, and PC Manager reads it back in Windows. */
+            handled = true;
+            OSNumber *n = OSDynamicCast(OSNumber, o);
+            uint8_t out[8];
+            if (n && n->unsigned32BitValue() <= 1) {
+                if (!wmiCall(0x04, 0x07, (uint8_t)(n->unsigned32BitValue() ? 2 : 1), out, sizeof(out), "SFRS"))
+                    ret = kIOReturnError;
+                cntCtl++;
+            } else ret = kIOReturnBadArgument;
+        }
         if (d->getObject("HWSMC-Refresh")) {
             /* One-shot snapshot for the helper (Huawei key, slow-charger check,
              * hwsmc status). Works with Diagnostics off; publishDiagnostics()
-             * runs below because handled is set. */
+             * runs below because handled is set. 0.4: plus battery details. */
             handled = true;
+            publishBatteryDetails();
         }
         if (d->getObject("HWSMC-KbdFW")) {
             /* SLIV test done in 0.2.2: firmware accepted (stat 0), nothing changed. */
@@ -763,6 +983,7 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
  *   F0Mn  fpe2  0                F1Mn  fpe2  0      (the fans can stop)
  *   F0Mx  fpe2  FanMaxRPMLeft    F1Mx  fpe2  FanMaxRPMRight
  *   TM0P  sp78  DDR (EC 0x17)    Tm0P  sp78  mainboard (EC 0x19)
+ *   PDTR / PPBR / PSTR  flt  power in / battery / system total (W, 0.4)
  * CPU (TC*), battery (TB*) and GPU temperatures are left to the plugins
  * that already publish them (AMDRyzenCPUPowerManagement, SMCBatteryManager,
  * SMCRadeonSensors). */
@@ -780,6 +1001,10 @@ void HuaweiSMCWMI::setupSmcKeys()
         addKey(SMC_MAKE_IDENTIFIER('F', d, 'M', 'x'), vsmcPlugin.data,
                valueWithFp(fanMaxRpm[i], SmcKeyTypeFpe2, nullptr, SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
     }
+    /* 0.4: power in W: PDTR DC in, PPBR battery (+ discharging), PSTR system total */
+    addKey(SMC_MAKE_IDENTIFIER('P','D','T','R'), vsmcPlugin.data, valueWithFlt(0, new HWPowerKey(0)));
+    addKey(SMC_MAKE_IDENTIFIER('P','P','B','R'), vsmcPlugin.data, valueWithFlt(0, new HWPowerKey(1)));
+    addKey(SMC_MAKE_IDENTIFIER('P','S','T','R'), vsmcPlugin.data, valueWithFlt(0, new HWPowerKey(2)));
     addKey(SMC_MAKE_IDENTIFIER('T','M','0','P'), vsmcPlugin.data,
            valueWithSp(0, SmcKeyTypeSp78, new HWTempKey(0)));
     addKey(SMC_MAKE_IDENTIFIER('T','m','0','P'), vsmcPlugin.data,
@@ -801,7 +1026,7 @@ bool HuaweiSMCWMI::vsmcHandler(void *target, void *refCon, IOService *vsmc, IONo
     return self->smcSubmitted;
 }
 
-/* Fans + the two SMC temperatures: 6 EC byte reads. */
+/* Fans + the two SMC temperatures (6 EC byte reads) + power (0.4, 14 more). */
 void HuaweiSMCWMI::refreshSensors()
 {
     uint32_t w;
@@ -810,6 +1035,12 @@ void HuaweiSMCWMI::refreshSensors()
     if (ecRead16(EC_RFSV, &w)) atomic_store_explicit(&gFanRpm[1], w, memory_order_relaxed);
     if (ecRead(0x17, &b))      atomic_store_explicit(&gTempC[0], (int32_t)b, memory_order_relaxed);
     if (ecRead(0x19, &b))      atomic_store_explicit(&gTempC[1], (int32_t)b, memory_order_relaxed);
+    HWPower p;
+    if (readPower(p)) {
+        atomic_store_explicit(&gPowerMw[0], p.inMw, memory_order_relaxed);
+        atomic_store_explicit(&gPowerMw[1], -p.batMw, memory_order_relaxed);   /* Apple: + = drawn from battery */
+        atomic_store_explicit(&gPowerMw[2], p.sysMw, memory_order_relaxed);
+    }
     cntSensorRefresh++;
 }
 

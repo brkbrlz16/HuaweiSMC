@@ -107,10 +107,16 @@ func showStatusNotification() {
 
     let p = powerInfo()
     var battery = p.pct.map { "Battery \($0)%" } ?? "Battery"
+    let power = getProp(svc, "power") as? [String: Any]
+    func pw(_ k: String) -> Int? { (power?[k] as? NSNumber)?.intValue }
     if p.onAC {
-        if let w = num("charger-watts"), w > 0 { battery += " · charger \(w) W" } else { battery += " · on AC" }
+        if let w = num("charger-watts"), w > 0 { battery += " · \(w) W charger" } else { battery += " · on AC" }
+        if let src = power?["source"] as? String, src != "none" { battery += " on \(src)" }
     } else {
         battery += " · on battery"
+    }
+    if let sys = pw("system-mw"), sys > 0 {
+        battery += String(format: " · using %.1f W", Double(sys) / 1000)
     }
 
     var parts: [String] = []
@@ -441,7 +447,7 @@ func status() {
                 "events-total", "event-last", "events-micmute", "events-airplane", "events-huaweikey",
                 "events-slowcharger", "controls-applied",
                 "wakes", "seconds-since-wake", "ec-direct", "ec-path", "ec-found-after-tries", "wake-notifier", "probe-raw-04", "mic-led-ec",
-                "charge-start-pct", "charge-stop-pct", "charge-control", "charge-reapplied", "perf-mode",
+                "charge-start-pct", "charge-stop-pct", "charge-control", "charge-reapplied", "perf-mode", "fn-priority", "power", "fw-power-limits-w", "battery-details",
                 "smc-keys", "smc-handler", "smc-submitted", "smc-submit-ret", "acpi-calls"]
     for k in keys {
         if let v = getProp(svc, k) { print("\(k): \(v)") }
@@ -456,6 +462,7 @@ func usage() -> Never {
            hwsmc micled 0|1
            hwsmc chargelimit off|50..100
            hwsmc perf on|off|status
+           hwsmc fnpriority functions|hotkeys|status
            hwsmc mic
            hwsmc airplane
            hwsmc daemon
@@ -510,6 +517,21 @@ case "perf":
         let v = (getProp(svc, "perf-mode") as? NSNumber)?.intValue ?? -1
         IOObjectRelease(svc)
         print(v == 1 ? "performance (up to 54 W on AC)" : v == 0 ? "balanced (up to 45 W)" : "unknown")
+    default: usage()
+    }
+case "fnpriority":
+    // PC Manager's "Prioritise functions / hotkeys". Stored in the EC, so it
+    // also applies in Windows (PC Manager reads it back).
+    guard args.count == 3 else { usage() }
+    switch args[2] {
+    case "functions": exit(setProp("HWSMC-FnPriority", 1) ? 0 : 1)
+    case "hotkeys":   exit(setProp("HWSMC-FnPriority", 0) ? 0 : 1)
+    case "status":
+        refreshSnapshot()
+        let svc = findService()
+        guard svc != 0 else { print("HuaweiSMC kext not found"); exit(1) }
+        print((getProp(svc, "fn-priority") as? String) ?? "unknown")
+        IOObjectRelease(svc)
     default: usage()
     }
 case "mic":
