@@ -111,12 +111,12 @@ func showStatusNotification() {
     func pw(_ k: String) -> Int? { (power?[k] as? NSNumber)?.intValue }
     if p.onAC {
         if let w = num("charger-watts"), w > 0 { battery += " · \(w) W charger" } else { battery += " · on AC" }
-        if let src = power?["source"] as? String, src != "none" { battery += " on \(src)" }
+        if let port = power?["charger-port"] as? String, port != "none" { battery += " (\(port) port)" }
     } else {
         battery += " · on battery"
-    }
-    if let sys = pw("system-mw"), sys > 0 {
-        battery += String(format: " · using %.1f W", Double(sys) / 1000)
+        if let sys = pw("system-mw"), sys > 0 {
+            battery += String(format: " · using %.1f W", Double(sys) / 1000)
+        }
     }
 
     var parts: [String] = []
@@ -463,6 +463,7 @@ func usage() -> Never {
            hwsmc chargelimit off|50..100
            hwsmc perf on|off|status
            hwsmc fnpriority functions|hotkeys|status
+           hwsmc ecdump
            hwsmc mic
            hwsmc airplane
            hwsmc daemon
@@ -518,6 +519,18 @@ case "perf":
         IOObjectRelease(svc)
         print(v == 1 ? "performance (up to 54 W on AC)" : v == 0 ? "balanced (up to 45 W)" : "unknown")
     default: usage()
+    }
+case "ecdump":
+    // Read-only dump of all 256 EC registers (for finding unknown values).
+    guard setProp("HWSMC-ECDump", 1) else { exit(1) }
+    let svc = findService()
+    guard svc != 0, let raw = getProp(svc, "ec-dump") as? Data, raw.count == 256 else { print("no dump"); exit(1) }
+    let d = [UInt8](raw)
+    IOObjectRelease(svc)
+    print("     " + (0..<16).map { String(format: "%02X", $0) }.joined(separator: " "))
+    for row in 0..<16 {
+        let bytes = (0..<16).map { String(format: "%02X", d[row * 16 + $0]) }.joined(separator: " ")
+        print(String(format: "%02X:  ", row * 16) + bytes)
     }
 case "fnpriority":
     // PC Manager's "Prioritise functions / hotkeys". Stored in the EC, so it

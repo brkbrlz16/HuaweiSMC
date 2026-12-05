@@ -101,7 +101,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.4.0"
+#define HWSMC_VERSION "0.4.1"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -227,7 +227,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.4.0"),
+        parseModuleVersion("0.4.1"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -589,11 +589,13 @@ bool HuaweiSMCWMI::readPower(HWPower &p)
         if (w & 0x8000) p.batMa = (int32_t)w - 0x10000;     /* already signed */
         else            p.batMa = (st & 0x08) ? -(int32_t)w : (int32_t)w;
     }
-    if (p.src == 1 || p.src == 2)
-        p.inMw = (int32_t)((uint64_t)p.mv[p.src - 1] * p.ma[p.src - 1] / 1000);
+    /* 0.4.1: UCPS stays 0 while charging, so take the port that has voltage.
+     * The port current does not follow the load (128 mA at 20 V under a 40 W
+     * load), so it is not used for input power. */
+    if (p.src == 0) p.src = p.mv[1] ? 2 : p.mv[0] ? 1 : 0;
     p.batMw = (int32_t)((int64_t)p.batMv * p.batMa / 1000);
-    p.sysMw = p.inMw - p.batMw;
-    if (p.sysMw < 0) p.sysMw = 0;
+    p.inMw = 0;
+    p.sysMw = p.batMw < 0 ? -p.batMw : 0;     /* known on battery only */
     p.ok = true;
     return true;
 }
@@ -616,14 +618,12 @@ void HuaweiSMCWMI::publishPower()
     if (readPower(p)) {
         OSDictionary *d = OSDictionary::withCapacity(10);
         if (d) {
-            dictSetStr(d, "source", p.src == 1 ? "USB-C 1" : p.src == 2 ? "USB-C 2" : "none");
-            dictSetNum(d, "usbc1-mv", p.mv[0]);
-            dictSetNum(d, "usbc1-ma", p.ma[0]);
-            dictSetNum(d, "usbc2-mv", p.mv[1]);
-            dictSetNum(d, "usbc2-ma", p.ma[1]);
-            dictSetNum(d, "input-mw", p.inMw);
+            /* The EC's second port (U1) is the upper one on the left side */
+            dictSetStr(d, "charger-port", p.src == 2 ? "upper" : p.src == 1 ? "lower" : "none");
+            dictSetNum(d, "upper-port-mv", p.mv[1]);
+            dictSetNum(d, "lower-port-mv", p.mv[0]);
             dictSetNum(d, "battery-mw", p.batMw);          /* + charging, - discharging */
-            dictSetNum(d, "system-mw", p.sysMw);
+            if (p.sysMw) dictSetNum(d, "system-mw", p.sysMw);
             dictSetNum(d, "battery-mv", p.batMv);
             dictSetNum(d, "battery-ma", p.batMa);
             setProperty("power", d);
@@ -702,6 +702,7 @@ void HuaweiSMCWMI::publishBatteryDetails()
         OSArray *cells = OSArray::withCapacity(4);
         for (unsigned i = 0; cells && i < 4; i++) {
             uint32_t mv = (uint32_t)out[1 + 2 * i] | ((uint32_t)out[2 + 2 * i] << 8);
+            if (!mv) continue;                            /* 3-cell pack: slot 4 is empty */
             OSNumber *n = OSNumber::withNumber((unsigned long long)mv, 32);
             if (n) { cells->setObject(n); n->release(); }
         }
@@ -940,6 +941,15 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
                 cntCtl++;
             } else ret = kIOReturnBadArgument;
         }
+        if (d->getObject("HWSMC-ECDump")) {
+            /* 0.4.1: read-only dump of all 256 EC bytes, on request only */
+            handled = true;
+            uint8_t dump[256];
+            for (unsigned i = 0; i < 256; i++)
+                if (!ecRead((uint8_t)i, &dump[i])) dump[i] = 0;
+            OSData *od = OSData::withBytes(dump, sizeof(dump));
+            if (od) { setProperty("ec-dump", od); od->release(); }
+        }
         if (d->getObject("HWSMC-Refresh")) {
             /* One-shot snapshot for the helper (Huawei key, slow-charger check,
              * hwsmc status). Works with Diagnostics off; publishDiagnostics()
@@ -983,7 +993,7 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
  *   F0Mn  fpe2  0                F1Mn  fpe2  0      (the fans can stop)
  *   F0Mx  fpe2  FanMaxRPMLeft    F1Mx  fpe2  FanMaxRPMRight
  *   TM0P  sp78  DDR (EC 0x17)    Tm0P  sp78  mainboard (EC 0x19)
- *   PDTR / PPBR / PSTR  flt  power in / battery / system total (W, 0.4)
+ *   PPBR  flt  battery power (W, 0.4)
  * CPU (TC*), battery (TB*) and GPU temperatures are left to the plugins
  * that already publish them (AMDRyzenCPUPowerManagement, SMCBatteryManager,
  * SMCRadeonSensors). */
@@ -1001,10 +1011,9 @@ void HuaweiSMCWMI::setupSmcKeys()
         addKey(SMC_MAKE_IDENTIFIER('F', d, 'M', 'x'), vsmcPlugin.data,
                valueWithFp(fanMaxRpm[i], SmcKeyTypeFpe2, nullptr, SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
     }
-    /* 0.4: power in W: PDTR DC in, PPBR battery (+ discharging), PSTR system total */
-    addKey(SMC_MAKE_IDENTIFIER('P','D','T','R'), vsmcPlugin.data, valueWithFlt(0, new HWPowerKey(0)));
+    /* 0.4: PPBR battery power in W (+ = drawn from the battery). 0.4.1: PDTR
+     * and PSTR removed until a real charger input reading is found. */
     addKey(SMC_MAKE_IDENTIFIER('P','P','B','R'), vsmcPlugin.data, valueWithFlt(0, new HWPowerKey(1)));
-    addKey(SMC_MAKE_IDENTIFIER('P','S','T','R'), vsmcPlugin.data, valueWithFlt(0, new HWPowerKey(2)));
     addKey(SMC_MAKE_IDENTIFIER('T','M','0','P'), vsmcPlugin.data,
            valueWithSp(0, SmcKeyTypeSp78, new HWTempKey(0)));
     addKey(SMC_MAKE_IDENTIFIER('T','m','0','P'), vsmcPlugin.data,

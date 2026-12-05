@@ -4,7 +4,7 @@ Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 
 
 It replaces **PWRBNotify**: the power-button code is included unchanged.
 
-## What 0.4.0 does
+## What 0.4.1 does
 
 | Feature | Where |
 |---|---|
@@ -20,8 +20,9 @@ It replaces **PWRBNotify**: the power-button code is included unchanged.
 | Fan speeds and DDR / mainboard temperatures as SMC keys (Stats, iStat) | kext (VirtualSMC plugin) |
 | Fans, temperatures, charger watts, backlight, Fn-lock, charge thresholds in ioreg every 5 s | kext (`Diagnostics`) |
 | The same snapshot once on request (`HWSMC-Refresh`), used by the helper, so it works with `Diagnostics` off | kext |
-| Power in / battery / system total as SMC keys `PDTR` / `PPBR` / `PSTR` (Stats, iStat), from the EC's USB-C and battery voltage and current (0.4) | kext (VirtualSMC plugin) |
-| Which USB-C port powers the laptop, with both ports' voltage and current (`power` in `hwsmc status`) (0.4) | kext |
+| Battery power as SMC key `PPBR` (Stats, iStat), from the EC's battery voltage and current (0.4) | kext (VirtualSMC plugin) |
+| Which USB-C port (upper / lower) the charger is on, and its voltage (`power` in `hwsmc status`) (0.4.1) | kext |
+| `hwsmc ecdump`: read-only dump of all 256 EC registers (0.4.1) | kext + `hwsmc` |
 | The power limits the firmware asks for (STAPM / slow / fast, `fw-power-limits-w`) (0.4) | kext |
 | `hwsmc fnpriority functions\|hotkeys`: PC Manager's Fn key priority (FNMD), kept by the EC and shared with Windows (0.4) | kext + `hwsmc` |
 | Battery details on request: design / full / remaining capacity, health, cycles, manufacture date, serial, cell voltages, firmware health value, name (`battery-details`) (0.4) | kext |
@@ -58,9 +59,11 @@ After sleep, if the EC changed the bit, the kext quietly restores it without sen
 | `F0Mx`, `F1Mx` | fpe2 | `FanMaxRPMLeft` / `FanMaxRPMRight` (default 4500 / 4400, measured in performance mode) |
 | `TM0P` | sp78 | DDR temperature (EC 0x17) |
 | `Tm0P` | sp78 | mainboard temperature (EC 0x19) |
-| `PDTR` | flt | power in from the USB-C charger, W (port V x I) |
 | `PPBR` | flt | battery power, W (positive = drawn from the battery) |
-| `PSTR` | flt | system total, W (power in minus power into the battery) |
+
+`PDTR` (power in) and `PSTR` (system total) were in 0.4.0 but removed in 0.4.1:
+the EC's USB-C port current does not follow the load, so there is no real
+charger input reading yet.
 
 CPU, battery and GPU temperatures are not duplicated: AMDRyzenCPUPowerManagement,
 SMCBatteryManager and SMCRadeonSensors already publish them.
