@@ -30,8 +30,8 @@
  *        (1 = uninstall), so the sandboxed settings pane can ask it things.
  *        The keyboard backlight level (F3, handled by the EC) is watched on
  *        the existing tick: a change is event 0xC010 + level (0 off, 1 low,
- *        2 high). HWSMC-KbdLevel is an experiment: 0..2 through Huawei's SLIV
- *        (WMI 2/7), 0x10..0x12 straight into EC 0xE9; result in kbd-level-test.
+ *        2 high). The level can't be set: the EC ignores both Huawei's SLIV
+ *        (WMI 2/7) and direct writes to 0xE9 (tested in 0.2.2 and 0.4.7).
  *      - 0.2 "Events": every Huawei event is sent to user-space listeners as
  *        message kHWSMCMessageEvent with the event code as the argument.
  *
@@ -82,7 +82,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define EC_MUTX     0xAE   /* mic mute LED */
 #define EC_LFSV     0xCB   /* 16-bit left fan rpm */
 #define EC_RFSV     0xCD   /* 16-bit right fan rpm */
-#define EC_KBBL     0xE9   /* backlight level 0/1/2 (Huawei's SLIV, WMI 2/7, writes it too) */
+#define EC_KBBL     0xE9   /* backlight level 0/1/2, read only (F3 is handled by the EC) */
 #define EC_STAT2    0x51   /* bit 2 BCHG charging, bit 3 BFCG fully charged (not used by the firmware) */
 #define EC_SCRS     0xB0   /* charge start threshold % */
 #define EC_TCRS     0xB1   /* charge stop threshold % */
@@ -111,7 +111,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.4.7"
+#define HWSMC_VERSION "0.4.8"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -237,7 +237,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.4.7"),
+        parseModuleVersion("0.4.8"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -268,10 +268,9 @@ class HuaweiSMCWMI : public IOHIDEventService {
     void checkFullCharge();
     int32_t  kbdLevel = -1;                   /* 0.4.7: last backlight level seen */
     void watchKbdLevel();
-    void testKbdLevel(uint32_t v);
     IOReturn setPerfMode(uint32_t on);
     GlobeMode mode = kGlobeFnTap;
-    bool diagnostics = true;
+    bool diagnostics = false;
     bool fnSync = true;
     bool controls = true;
     bool events = true;
@@ -571,15 +570,12 @@ void HuaweiSMCWMI::publishDiagnostics()
     uint8_t b;
     uint32_t w;
     if (ecRead(EC_FNLOCK, &b)) { setProperty("fnlock-state", (unsigned long long)((b >> 1) & 1), 32);
-                                 setProperty("probe-raw-04", (unsigned long long)b, 32);
                                  /* 0.4: FNMD = PC Manager's Fn key priority, shared with Windows */
                                  setProperty("fn-priority", (b & 1) ? "functions" : "hotkeys"); }
     if (ecRead(EC_ACPW, &b))   setProperty("charger-watts", (unsigned long long)b, 32);
     if (ecRead16(EC_LFSV, &w)) setProperty("fan-left-rpm",  (unsigned long long)w, 32);
     if (ecRead16(EC_RFSV, &w)) setProperty("fan-right-rpm", (unsigned long long)w, 32);
-    if (ecRead(EC_KBBL, &b))   setProperty("kbd-backlight-level", (unsigned long long)b, 32);
     if (ecRead16(EC_KBLD, &w)) setProperty("kbd-backlight-timeout", (unsigned long long)w, 32);
-    if (ecRead(EC_MUTX, &b))   setProperty("mic-led-ec", (unsigned long long)b, 32);
     /* Charge thresholds as the EC holds them (written by the VirtualSMC fork,
      * by PC Manager, or by HWSMC-ChargeLimit when charge control is on). */
     if (ecRead(EC_SCRS, &b))   setProperty("charge-start-pct", (unsigned long long)b, 32);
@@ -1026,6 +1022,7 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
                 if (fullCharge && changedLimit) {          /* a new limit replaces "charge to full" */
                     fullCharge = false;
                     setProperty("charge-to-full", (unsigned long long)0, 32);
+                    setProperty("charge-to-full-status", "ended: charge limit changed");
                     if (events) messageClients(kHWSMCMessageEvent, (void *)(uintptr_t)0xC004, 0);
                 }
                 chgStop = v;                    /* 0 = off: stop enforcing, write nothing */
@@ -1057,13 +1054,6 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
                 if (fullCharge) endFullCharge(false);
                 cntCtl++;
             } else ret = kIOReturnBadArgument;
-        }
-        if ((o = d->getObject("HWSMC-KbdLevel"))) {
-            handled = true;
-            OSNumber *n = OSDynamicCast(OSNumber, o);
-            uint32_t v = n ? n->unsigned32BitValue() : 0xFF;
-            if (v <= 2 || (v >= 0x10 && v <= 0x12)) { testKbdLevel(v); cntCtl++; }
-            else ret = kIOReturnBadArgument;
         }
         if ((o = d->getObject("HWSMC-HelperRequest"))) {
             handled = true;
@@ -1110,16 +1100,6 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
             handled = true;
             OSNumber *n = OSDynamicCast(OSNumber, o);
             if (n) setProperty("helper-pid", (unsigned long long)n->unsigned32BitValue(), 32);
-        }
-        if (d->getObject("HWSMC-KbdFW")) {
-            /* SLIV test done in 0.2.2: firmware accepted (stat 0), nothing changed. */
-            handled = true;
-            ret = kIOReturnUnsupported;
-        }
-        if (d->getObject("HWSMC-KbdLevel")) {
-            /* The EC ignores level writes (tested in 0.2): status only. */
-            handled = true;
-            ret = kIOReturnUnsupported;
         }
         if ((o = d->getObject("HWSMC-KbdTimeout"))) {
             handled = true;
@@ -1389,25 +1369,6 @@ void HuaweiSMCWMI::watchKbdLevel()
     if (!first && events) messageClients(kHWSMCMessageEvent, (void *)(uintptr_t)(0xC010 + b), 0);
 }
 
-/* 0.4.7 experiment: can the level be set? 0..2 through SLIV (WMI 2/7, which
- * takes 0..4 and stores half), 0x10..0x12 by writing EC 0xE9 directly. */
-void HuaweiSMCWMI::testKbdLevel(uint32_t v)
-{
-    uint8_t before = 0xFF, after = 0xFF, out[8] = {};
-    ecRead(EC_KBBL, &before);
-    bool ok;
-    const char *how;
-    if (v <= 2) { ok = wmiCall(0x02, 0x07, (uint8_t)(v * 2), out, sizeof(out), "SLIV"); how = "wmi"; }
-    else        { ok = ecWrite(EC_KBBL, (uint8_t)(v - 0x10)); how = "ec"; v -= 0x10; }
-    IOSleep(300);
-    ecRead(EC_KBBL, &after);
-    char buf[96];
-    snprintf(buf, sizeof(buf), "%s: wanted %u, call %s (status %u), level %u -> %u",
-             how, v, ok ? "ok" : "failed", out[0], before, after);
-    setProperty("kbd-level-test", buf);
-    IOLog("HuaweiSMC: backlight test %s\n", buf);
-}
-
 void HuaweiSMCWMI::applyChargeLimit()
 {
     if (!ec || chgStop < 50 || chgStop > 100) return;
@@ -1459,7 +1420,7 @@ bool HuaweiSMCWMI::start(IOService *provider)
         else if (m->isEqualTo("HuaweiKey")) mode = kGlobeHuaweiKey;
         else                                mode = kGlobeFnTap;
     }
-    diagnostics = boolProp("Diagnostics", true);
+    diagnostics = boolProp("Diagnostics", false);
     fnSync      = boolProp("FnLockSync", true);
     controls    = boolProp("Controls", true);
     events      = boolProp("Events", true);

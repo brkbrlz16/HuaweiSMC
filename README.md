@@ -86,7 +86,7 @@ The kext now needs **Lilu** and **VirtualSMC** loaded before it (OpenCore
 | Key | Values | Default |
 |---|---|---|
 | `GlobeKey` | `FnTap`, `HuaweiKey`, `Off` | `FnTap` |
-| `Diagnostics` | `true` / `false` | `true` |
+| `Diagnostics` | `true` / `false` | `false` (0.4.8) |
 | `FnLockSync` | `true` / `false` | `true` |
 | `Controls` | `true` / `false` (accept settings from `hwsmc`) | `true` |
 | `Events` | `true` / `false` (send events to the helper) | `true` |
@@ -192,6 +192,11 @@ kext never writes the thresholds. While it is on:
   - the keyboard backlight level (F3) is watched and sent to the helper
     (events 0xC010..0xC012); `HWSMC-KbdLevel` tests whether it can be set
     (`hwsmc kbdlevel`), result in `kbd-level-test`
+- 0.4.8: clean-up. Removed the backlight write tests (`HWSMC-KbdLevel`,
+  `HWSMC-KbdFW`: the EC ignores both routes) and the debugging values
+  `probe-raw-04` and `mic-led-ec`; the backlight level is kept current by the
+  F3 watcher only. `Diagnostics` is off by default: the helper, `hwsmc status`
+  and the settings pane ask for fresh values themselves (`HWSMC-Refresh`)
 
 `charge-control` shows the active limit (0 = off), `charge-reapplied` how often
 it had to be put back.
