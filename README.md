@@ -29,10 +29,15 @@ It replaces **PWRBNotify**: the power-button code is included unchanged.
 
 ### Fn-lock and the macOS setting
 
-| macOS "Use F1, F2… as standard function keys" | EC Fn-lock | Huawei PC Manager name |
-|---|---|---|
-| On | 0 (LED off) | Prioritise functions |
-| Off | 1 (LED on) | Prioritise hotkeys |
+| macOS "Use F1, F2… as standard function keys" | EC Fn-lock (FNLE, bit 1) |
+|---|---|
+| On | 0 (LED off) |
+| Off | 1 (LED on) |
+
+This holds with PC Manager's **Prioritise functions** (FNMD, bit 0 = 1). That
+setting is separate: `hwsmc fnpriority functions|hotkeys` sets it, the EC keeps
+it, and Windows uses the same value. With **Prioritise hotkeys** the macOS
+checkbox acts reversed.
 
 ### How the Fn tap works
 
@@ -59,7 +64,7 @@ After sleep, if the EC changed the bit, the kext quietly restores it without sen
 | `F0Mx`, `F1Mx` | fpe2 | `FanMaxRPMLeft` / `FanMaxRPMRight` (default 4500 / 4400, measured in performance mode) |
 | `TM0P` | sp78 | DDR temperature (EC 0x17) |
 | `Tm0P` | sp78 | mainboard temperature (EC 0x19) |
-| `PPBR` | flt | battery power, W (positive = drawn from the battery) |
+| `PPBR` | flt | power drawn from the battery, W (0 on AC, like a real Mac) |
 
 `PDTR` (power in) and `PSTR` (system total) were in 0.4.0 but removed in 0.4.1:
 the EC's USB-C port current does not follow the load, so there is no real

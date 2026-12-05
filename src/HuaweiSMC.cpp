@@ -84,7 +84,6 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define EC_SNM      0x82   /* 16-bit battery serial */
 #define EC_DEC      0x84   /* 16-bit design capacity (mAh) */
 #define EC_DEV      0x86   /* 16-bit design voltage (mV) */
-#define EC_BME      0x88   /* 16-bit manufacture date (SBS format) */
 #define EC_BTC      0x8C   /* 16-bit battery current (mA) */
 #define EC_BTV      0x8E   /* 16-bit battery voltage (mV) */
 #define EC_CAP      0x94   /* 16-bit remaining capacity (mAh) */
@@ -101,7 +100,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.4.1"
+#define HWSMC_VERSION "0.4.2"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -146,7 +145,7 @@ struct CallStat {
 static _Atomic(uint32_t) gFanRpm[2];
 static _Atomic(int32_t)  gTempC[2];          /* 0 = DDR (TM0P), 1 = mainboard (Tm0P) */
 static _Atomic(uint64_t) gLastSmcRead;       /* uptime of the last SMC read */
-static _Atomic(int32_t)  gPowerMw[3];        /* 0.4: 0 PDTR (in), 1 PPBR (battery), 2 PSTR (system) */
+static _Atomic(int32_t)  gPowerMw[1];        /* 0.4: PPBR, power drawn from the battery */
 
 static inline void markSmcRead()
 {
@@ -201,7 +200,7 @@ struct HWPower {
     uint32_t mv[2] = {0, 0}, ma[2] = {0, 0};
     uint32_t batMv = 0;
     int32_t  batMa = 0;               /* + charging, - discharging */
-    int32_t  inMw = 0, batMw = 0, sysMw = 0;
+    int32_t  batMw = 0, sysMw = 0;
     bool     ok = false;
 };
 
@@ -227,7 +226,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.4.1"),
+        parseModuleVersion("0.4.2"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -589,12 +588,11 @@ bool HuaweiSMCWMI::readPower(HWPower &p)
         if (w & 0x8000) p.batMa = (int32_t)w - 0x10000;     /* already signed */
         else            p.batMa = (st & 0x08) ? -(int32_t)w : (int32_t)w;
     }
-    /* 0.4.1: UCPS stays 0 while charging, so take the port that has voltage.
+    /* 0.4.2: UCPS stays 0 while charging, so take the port that has voltage.
      * The port current does not follow the load (128 mA at 20 V under a 40 W
      * load), so it is not used for input power. */
     if (p.src == 0) p.src = p.mv[1] ? 2 : p.mv[0] ? 1 : 0;
     p.batMw = (int32_t)((int64_t)p.batMv * p.batMa / 1000);
-    p.inMw = 0;
     p.sysMw = p.batMw < 0 ? -p.batMw : 0;     /* known on battery only */
     p.ok = true;
     return true;
@@ -691,13 +689,20 @@ void HuaweiSMCWMI::publishBatteryDetails()
     if (ecRead16(EC_BCT, &w)) dictSetNum(d, "cycles", w);
     if (ecRead16(EC_DEV, &w)) dictSetNum(d, "design-mv", w);
     if (ecRead16(EC_SNM, &w)) dictSetNum(d, "serial", w);
-    if (ecRead16(EC_BME, &w) && w) {
-        char date[16];
-        snprintf(date, sizeof(date), "%04u-%02u-%02u", 1980 + (w >> 9), (w >> 5) & 0x0F, w & 0x1F);
-        dictSetStr(d, "manufactured", date);
-    }
-
     uint8_t out[48];
+    /* 0.4.2: manufacture date from Huawei's GBAI (SBS format); EC 0x88 was not it.
+     * Shown only if it decodes to a plausible date. */
+    if (wmiCall(0x02, 0x0C, 0x04, out, sizeof(out), "GBAIdate")) {
+        uint32_t v = (uint32_t)out[1] | ((uint32_t)out[2] << 8);
+        uint32_t y = 1980 + (v >> 9), m = (v >> 5) & 0x0F, dd = v & 0x1F;
+        if (y >= 2015 && y <= 2035 && m >= 1 && m <= 12 && dd >= 1) {
+            char date[16];
+            snprintf(date, sizeof(date), "%04u-%02u-%02u", y, m, dd);
+            dictSetStr(d, "manufactured", date);
+        } else {
+            dictSetNum(d, "manufactured-raw", v);      /* to decode by hand if needed */
+        }
+    }
     if (wmiCall(0x02, 0x0C, 0x0A, out, sizeof(out), "GBAIcells")) {
         OSArray *cells = OSArray::withCapacity(4);
         for (unsigned i = 0; cells && i < 4; i++) {
@@ -942,7 +947,7 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
             } else ret = kIOReturnBadArgument;
         }
         if (d->getObject("HWSMC-ECDump")) {
-            /* 0.4.1: read-only dump of all 256 EC bytes, on request only */
+            /* 0.4.2: read-only dump of all 256 EC bytes, on request only */
             handled = true;
             uint8_t dump[256];
             for (unsigned i = 0; i < 256; i++)
@@ -1011,9 +1016,9 @@ void HuaweiSMCWMI::setupSmcKeys()
         addKey(SMC_MAKE_IDENTIFIER('F', d, 'M', 'x'), vsmcPlugin.data,
                valueWithFp(fanMaxRpm[i], SmcKeyTypeFpe2, nullptr, SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
     }
-    /* 0.4: PPBR battery power in W (+ = drawn from the battery). 0.4.1: PDTR
+    /* 0.4: PPBR battery power in W (+ = drawn from the battery). 0.4.2: PDTR
      * and PSTR removed until a real charger input reading is found. */
-    addKey(SMC_MAKE_IDENTIFIER('P','P','B','R'), vsmcPlugin.data, valueWithFlt(0, new HWPowerKey(1)));
+    addKey(SMC_MAKE_IDENTIFIER('P','P','B','R'), vsmcPlugin.data, valueWithFlt(0, new HWPowerKey(0)));
     addKey(SMC_MAKE_IDENTIFIER('T','M','0','P'), vsmcPlugin.data,
            valueWithSp(0, SmcKeyTypeSp78, new HWTempKey(0)));
     addKey(SMC_MAKE_IDENTIFIER('T','m','0','P'), vsmcPlugin.data,
@@ -1046,9 +1051,8 @@ void HuaweiSMCWMI::refreshSensors()
     if (ecRead(0x19, &b))      atomic_store_explicit(&gTempC[1], (int32_t)b, memory_order_relaxed);
     HWPower p;
     if (readPower(p)) {
-        atomic_store_explicit(&gPowerMw[0], p.inMw, memory_order_relaxed);
-        atomic_store_explicit(&gPowerMw[1], -p.batMw, memory_order_relaxed);   /* Apple: + = drawn from battery */
-        atomic_store_explicit(&gPowerMw[2], p.sysMw, memory_order_relaxed);
+        /* 0.4.2: like a real Mac, only power drawn from the battery; 0 while charging */
+        atomic_store_explicit(&gPowerMw[0], p.batMw < 0 ? -p.batMw : 0, memory_order_relaxed);
     }
     cntSensorRefresh++;
 }
