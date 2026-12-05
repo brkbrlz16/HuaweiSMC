@@ -4,7 +4,7 @@ Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 
 
 It replaces **PWRBNotify**: the power-button code is included unchanged.
 
-## What 0.4.1 does
+## What it does
 
 | Feature | Where |
 |---|---|
@@ -179,6 +179,9 @@ kext never writes the thresholds. While it is on:
   the custom thresholds in the EC
 - 0.4.5: the kext also publishes the VirtualSMC fork's charge-limit state as
   `macos-charge-limit`, for the settings pane (its sandbox can't read the fork)
+- 0.4.6: SMCBatteryManager doesn't register as a service, so IOKit matching
+  can't find it; the kext now finds it by walking the registry (used for
+  `macos-charge-limit` and when turning the custom limit off)
 
 `charge-control` shows the active limit (0 = off), `charge-reapplied` how often
 it had to be put back.
