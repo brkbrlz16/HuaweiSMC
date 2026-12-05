@@ -4,7 +4,7 @@ Companion kext for a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh**. Version 
 
 It replaces **PWRBNotify**: the power-button code is included unchanged.
 
-## What 0.3.4 does
+## What 0.3.5 does
 
 | Feature | Where |
 |---|---|
@@ -15,8 +15,11 @@ It replaces **PWRBNotify**: the power-button code is included unchanged.
 | Mic mute on **Fn+F7**, mic LED follows the mute state | `hwsmc` helper |
 | Airplane mode on **Fn+F9** (Wi-Fi + Bluetooth off, restored after) | `hwsmc` helper |
 | Slow-charger notification (event 0x296) | `hwsmc` helper |
+| Huawei key (**Fn+F10**): status notification (battery, charger, mode, CPU, fans, charge limit); will open the HuaweiSMC app once it exists. Ignored when `GlobeKey` is `HuaweiKey` | `hwsmc` helper |
+| Performance mode needs at least 20% battery, as in PC Manager | `hwsmc` helper |
 | Fan speeds and DDR / mainboard temperatures as SMC keys (Stats, iStat) | kext (VirtualSMC plugin) |
 | Fans, temperatures, charger watts, backlight, Fn-lock, charge thresholds in ioreg every 5 s | kext (`Diagnostics`) |
+| The same snapshot once on request (`HWSMC-Refresh`), used by the helper, so it works with `Diagnostics` off | kext |
 
 ### Fn-lock and the macOS setting
 
@@ -132,6 +135,11 @@ firmware's own `STUB` method, the same call PC Manager makes. The firmware sets
 the APU power limit itself: 45 W balanced, 54 W performance. It only works on
 AC; on battery the firmware refuses (event 0x2A6, the helper shows a
 notification). If RyzenStatus also sets power limits, whichever writes last wins.
+
+Like PC Manager, the helper also requires at least 20% battery (0.3.5):
+`hwsmc perf on` refuses below that, and if Fn+P turns it on below 20% the daemon
+switches back to balanced and shows a notification. The firmware turns
+performance mode off on sleep and restart, as in Windows. Fn+P works natively.
 
 ### Optional charge control
 

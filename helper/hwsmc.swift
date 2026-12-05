@@ -14,6 +14,7 @@
 
 import Foundation
 import IOKit
+import IOKit.ps
 import CoreAudio
 import CoreWLAN
 
@@ -21,6 +22,7 @@ import CoreWLAN
 
 let EV_MICMUTE: UInt32  = 0x287
 let EV_AIRPLANE: UInt32 = 0x289
+let EV_HUAWEIKEY: UInt32 = 0x28A
 let EV_SLOWCHG: UInt32  = 0x296
 let EV_PERF_OFF: UInt32 = 0x2A0
 let EV_PERF_ON: UInt32  = 0x2A1
@@ -57,13 +59,85 @@ func setProp(_ key: String, _ value: Int) -> Bool {
     return r == KERN_SUCCESS
 }
 
+// MARK: - Battery
+
+/// Battery charge in percent, as macOS shows it. nil if it can't be read
+/// (then nothing is blocked).
+func batteryPercent() -> Int? {
+    guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+          let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return nil }
+    for ps in list {
+        guard let d = IOPSGetPowerSourceDescription(info, ps)?.takeUnretainedValue() as? [String: Any],
+              (d[kIOPSTypeKey] as? String) == kIOPSInternalBatteryType,
+              let cur = d[kIOPSCurrentCapacityKey] as? Int,
+              let max = d[kIOPSMaxCapacityKey] as? Int, max > 0 else { continue }
+        return cur * 100 / max
+    }
+    return nil
+}
+
+/// PC Manager's rule: performance mode needs at least this much battery.
+/// (The firmware itself only checks that the charger is connected.)
+let PERF_MIN_BATTERY = 20
+
+/// Ask the kext for a fresh snapshot (works with Diagnostics off too).
+func refreshSnapshot() {
+    _ = setProp("HWSMC-Refresh", 1)
+}
+
+/// Battery percent and whether a charger is connected, as macOS sees them.
+func powerInfo() -> (pct: Int?, onAC: Bool) {
+    let pct = batteryPercent()
+    var onAC = false
+    if let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+       let src = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() {
+        onAC = (src as String) == kIOPSACPowerValue
+    }
+    return (pct, onAC)
+}
+
+/// Huawei key (Fn+F10): placeholder for opening the future HuaweiSMC app.
+/// For now, a one-shot status notification. Reads happen only on the key press.
+func showStatusNotification() {
+    refreshSnapshot()
+    let svc = findService()
+    guard svc != 0 else { notify("HuaweiSMC", "The HuaweiSMC kext isn't loaded."); return }
+    defer { IOObjectRelease(svc) }
+    func num(_ k: String) -> Int? { (getProp(svc, k) as? NSNumber)?.intValue }
+
+    let p = powerInfo()
+    var battery = p.pct.map { "Battery \($0)%" } ?? "Battery"
+    if p.onAC {
+        if let w = num("charger-watts"), w > 0 { battery += " · charger \(w) W" } else { battery += " · on AC" }
+    } else {
+        battery += " · on battery"
+    }
+
+    var parts: [String] = []
+    parts.append(num("perf-mode") == 1 ? "Performance mode" : "Balanced mode")
+    if let t = getProp(svc, "temperatures-c") as? [String: Any], let c = (t["cpu"] as? NSNumber)?.intValue {
+        parts.append("CPU \(c) °C")
+    }
+    if let l = num("fan-left-rpm"), let r = num("fan-right-rpm") {
+        parts.append(l == 0 && r == 0 ? "fans off" : "fans \(l)/\(r) rpm")
+    }
+    if let ctl = num("charge-control"), ctl > 0 {
+        parts.append("charge limit \(ctl)% (hwsmc)")
+    } else if let stop = num("charge-stop-pct") {
+        parts.append(stop >= 100 ? "no charge limit" : "charge limit \(stop)%")
+    }
+    notify("MateBook Status", parts.joined(separator: " · "), subtitle: battery)
+}
+
 // MARK: - Notifications
 
-func notify(_ title: String, _ text: String) {
+func notify(_ title: String, _ text: String, subtitle: String? = nil) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
     let esc = { (s: String) in s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") }
-    p.arguments = ["-e", "display notification \"\(esc(text))\" with title \"\(esc(title))\""]
+    var script = "display notification \"\(esc(text))\" with title \"\(esc(title))\""
+    if let sub = subtitle { script += " subtitle \"\(esc(sub))\"" }
+    p.arguments = ["-e", script]
     try? p.run()
 }
 
@@ -248,6 +322,7 @@ func isRepeat(_ code: UInt32) -> Bool {
     switch code {
     case EV_PERF_ON, EV_PERF_OFF, EV_PERF_REFUSED: window = 3
     case EV_SLOWCHG: window = 30
+    case EV_HUAWEIKEY: window = 1
     default: return false
     }
     let now = Date()
@@ -256,15 +331,25 @@ func isRepeat(_ code: UInt32) -> Bool {
     return false
 }
 
+var perfRevertedAt: Date?
+
 func handleEvent(_ code: UInt32) {
     hlog(String(format: "event 0x%x", code))
     if isRepeat(code) { hlog("  (repeat, ignored)"); return }
     switch code {
     case EV_MICMUTE:  toggleMic()
     case EV_AIRPLANE: toggleAirplane()
+    case EV_HUAWEIKEY:
+        // In GlobeKey=HuaweiKey mode this key is the Globe key; leave it alone.
+        let svc = findService()
+        let globe = svc != 0 ? (getProp(svc, "globe-mode") as? String) : nil
+        if svc != 0 { IOObjectRelease(svc) }
+        if globe == "HuaweiKey" { return }
+        showStatusNotification()
     case EV_SLOWCHG:
-        // The kext refreshes charger-watts every 5 s; wait so the value is current.
+        // Give the EC a few seconds to settle on the charger's wattage.
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+            refreshSnapshot()
             var watts = 0
             let svc = findService()
             if svc != 0 {
@@ -278,8 +363,18 @@ func handleEvent(_ code: UInt32) {
             }
         }
     case EV_PERF_ON:
+        // Fn+P bypasses `hwsmc perf on`, so apply the battery rule here too.
+        if let pct = batteryPercent(), pct < PERF_MIN_BATTERY {
+            hlog("  battery \(pct)%: below \(PERF_MIN_BATTERY)%, switching back to balanced")
+            perfRevertedAt = Date()
+            setProp("HWSMC-Perf", 0)
+            notify("Performance Mode", "Performance mode needs at least \(PERF_MIN_BATTERY)% battery.")
+            return
+        }
         notify("Performance Mode", "On: the processor may use up to 54 W while plugged in.")
     case EV_PERF_OFF:
+        // Silent when it's our own revert from the battery rule.
+        if let t = perfRevertedAt, Date().timeIntervalSince(t) < 5 { perfRevertedAt = nil; return }
         notify("Performance Mode", "Off: balanced (up to 45 W).")
     case EV_PERF_REFUSED:
         notify("Performance Mode", "Performance mode needs the charger connected.")
@@ -336,6 +431,7 @@ func runDaemon() -> Never {
 // MARK: - CLI
 
 func status() {
+    refreshSnapshot()
     let svc = findService()
     guard svc != 0 else { print("HuaweiSMC kext not found"); exit(1) }
     defer { IOObjectRelease(svc) }
@@ -345,7 +441,7 @@ func status() {
                 "events-total", "event-last", "events-micmute", "events-airplane", "events-huaweikey",
                 "events-slowcharger", "controls-applied",
                 "wakes", "seconds-since-wake", "ec-direct", "ec-path", "ec-found-after-tries", "wake-notifier", "probe-raw-04", "mic-led-ec",
-                "charge-start-pct", "charge-stop-pct", "charge-control", "charge-reapplied", "perf-mode", "ec-fwmd", "ec-cwmd",
+                "charge-start-pct", "charge-stop-pct", "charge-control", "charge-reapplied", "perf-mode",
                 "smc-keys", "smc-handler", "smc-submitted", "smc-submit-ret", "acpi-calls"]
     for k in keys {
         if let v = getProp(svc, k) { print("\(k): \(v)") }
@@ -401,7 +497,12 @@ case "chargelimit":
 case "perf":
     guard args.count == 3 else { usage() }
     switch args[2] {
-    case "on":  exit(setProp("HWSMC-Perf", 1) ? 0 : 1)
+    case "on":
+        if let pct = batteryPercent(), pct < PERF_MIN_BATTERY {
+            print("Battery is at \(pct)%. Performance mode needs at least \(PERF_MIN_BATTERY)%.")
+            exit(1)
+        }
+        exit(setProp("HWSMC-Perf", 1) ? 0 : 1)
     case "off": exit(setProp("HWSMC-Perf", 0) ? 0 : 1)
     case "status":
         let svc = findService()

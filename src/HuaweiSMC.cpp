@@ -17,7 +17,8 @@
  *          "HuaweiKey" Fn+F10 = Globe (no Fn-lock reads at all)
  *          "Off"
  *      - publishes diagnostics in ioreg (fans, temps, charger, backlight)
- *        every 50 ticks (5 s) if "Diagnostics" is true.
+ *        every 50 ticks (5 s) if "Diagnostics" is true, and once on
+ *        request (HWSMC-Refresh) either way.
  *      - 0.2 "FnLockSync": the EC Fn-lock follows macOS's
  *        "Use F1, F2, etc. keys as standard function keys" (HIDFKeyMode).
  *      - 0.2 "Controls": user space can set HWSMC-MicLED and
@@ -80,7 +81,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.3.4"
+#define HWSMC_VERSION "0.3.5"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -181,7 +182,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.3.4"),
+        parseModuleVersion("0.3.5"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -496,14 +497,11 @@ void HuaweiSMCWMI::publishDiagnostics()
     if (ecRead(EC_KBBL, &b))   setProperty("kbd-backlight-level", (unsigned long long)b, 32);
     if (ecRead16(EC_KBLD, &w)) setProperty("kbd-backlight-timeout", (unsigned long long)w, 32);
     if (ecRead(EC_MUTX, &b))   setProperty("mic-led-ec", (unsigned long long)b, 32);
-    /* Charge thresholds as the EC holds them (written by macOS via SSDT-CHLS
-     * or by PC Manager). Read only: the kext never writes them. */
+    /* Charge thresholds as the EC holds them (written by the VirtualSMC fork,
+     * by PC Manager, or by HWSMC-ChargeLimit when charge control is on). */
     if (ecRead(EC_SCRS, &b))   setProperty("charge-start-pct", (unsigned long long)b, 32);
     if (ecRead(EC_TCRS, &b))   setProperty("charge-stop-pct",  (unsigned long long)b, 32);
     if (ecRead(EC_OKTS, &b))   setProperty("perf-mode", (unsigned long long)b, 32);
-    /* Investigation: fan mode bytes PC Manager may set alongside performance mode */
-    if (ecRead(0x62, &b))      setProperty("ec-fwmd", (unsigned long long)b, 32);
-    if (ecRead(0x64, &b))      setProperty("ec-cwmd", (unsigned long long)b, 32);
 
     static const struct { const char *name; uint8_t off; } temps[9] = {
         { "cpu", 0x10 }, { "typec1", 0x12 }, { "tcnc", 0x13 }, { "tcgn", 0x15 }, { "tcvn", 0x16 },
@@ -722,6 +720,12 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
                 applyChargeLimit();
                 cntCtl++;
             } else ret = kIOReturnBadArgument;
+        }
+        if (d->getObject("HWSMC-Refresh")) {
+            /* One-shot snapshot for the helper (Huawei key, slow-charger check,
+             * hwsmc status). Works with Diagnostics off; publishDiagnostics()
+             * runs below because handled is set. */
+            handled = true;
         }
         if (d->getObject("HWSMC-KbdFW")) {
             /* SLIV test done in 0.2.2: firmware accepted (stat 0), nothing changed. */
