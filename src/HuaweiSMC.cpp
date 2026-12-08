@@ -1,5 +1,6 @@
 /*
- * HuaweiSMC 0.2 - Huawei MateBook 16 (Ryzen 7 5800H) companion kext
+ * HuaweiSMC - Huawei MateBook 16 (Ryzen 7 5800H) companion kext
+ * Copyright (c) 2026 brkbrlz16. BSD 3-Clause License, see LICENSE.
  *
  * Two services in one kext:
  *
@@ -32,6 +33,10 @@
  *        the existing tick: a change is event 0xC010 + level (0 off, 1 low,
  *        2 high). The level can't be set: the EC ignores both Huawei's SLIV
  *        (WMI 2/7) and direct writes to 0xE9 (tested in 0.2.2 and 0.4.7).
+ *      - 0.4.9 HWSMC-HUD (0/1): the helper's "show on-screen indicators"
+ *        setting, kept here so the sandboxed settings pane can read and change
+ *        it (shown as hud-enabled; the helper is told with event 0xC020 + v and
+ *        gives its saved value back at each login).
  *      - 0.2 "Events": every Huawei event is sent to user-space listeners as
  *        message kHWSMCMessageEvent with the event code as the argument.
  *
@@ -111,7 +116,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.4.8"
+#define HWSMC_VERSION "0.4.9"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -237,7 +242,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.4.8"),
+        parseModuleVersion("0.4.9"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -267,6 +272,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     void endFullCharge(bool full);
     void checkFullCharge();
     int32_t  kbdLevel = -1;                   /* 0.4.7: last backlight level seen */
+    uint32_t hudEnabled = 1;                  /* 0.4.9: helper's on-screen indicators setting */
     void watchKbdLevel();
     IOReturn setPerfMode(uint32_t on);
     GlobeMode mode = kGlobeFnTap;
@@ -1055,6 +1061,18 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
                 cntCtl++;
             } else ret = kIOReturnBadArgument;
         }
+        if ((o = d->getObject("HWSMC-HUD"))) {
+            handled = true;
+            OSNumber *n = OSDynamicCast(OSNumber, o);
+            if (n && n->unsigned32BitValue() <= 1) {
+                uint32_t v = n->unsigned32BitValue();
+                bool changed = (v != hudEnabled);
+                hudEnabled = v;
+                setProperty("hud-enabled", (unsigned long long)v, 32);
+                if (changed && events) messageClients(kHWSMCMessageEvent, (void *)(uintptr_t)(0xC020 + v), 0);
+                cntCtl++;
+            } else ret = kIOReturnBadArgument;
+        }
         if ((o = d->getObject("HWSMC-HelperRequest"))) {
             handled = true;
             OSNumber *n = OSDynamicCast(OSNumber, o);
@@ -1449,6 +1467,7 @@ bool HuaweiSMCWMI::start(IOService *provider)
     if (diagnostics) publishDiagnostics();
     setProperty("charge-control", (unsigned long long)0, 32);
     setProperty("charge-to-full", (unsigned long long)0, 32);
+    setProperty("hud-enabled", (unsigned long long)1, 32);
     loadChargeLimitFromNVRAM();
     if (smcEnabled) {
         setupSmcKeys();
