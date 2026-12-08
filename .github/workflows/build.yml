@@ -27,10 +27,15 @@ jobs:
           nm -g build/HuaweiSMC.kext/Contents/MacOS/HuaweiSMC | grep -E "kmod_info|_start|_stop" || true
           ls -R build
 
-      - name: Zip
+      - name: Zip (kext, license, credits and the SDKs' licenses)
         run: |
+          mkdir -p build/licenses
+          cp LICENSE CREDITS.md build/
+          cp Lilu/LICENSE.txt build/licenses/Lilu-LICENSE.txt
+          cp VirtualSMC/LICENSE.txt build/licenses/VirtualSMC-LICENSE.txt
+          cp MacKernelSDK/LICENSE.txt build/licenses/MacKernelSDK-LICENSE.txt
           cd build
-          zip -r HuaweiSMC.zip HuaweiSMC.kext
+          zip -r HuaweiSMC.zip HuaweiSMC.kext LICENSE CREDITS.md licenses
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
