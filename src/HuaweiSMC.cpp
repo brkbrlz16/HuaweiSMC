@@ -44,7 +44,11 @@
  *        The 5 s check still writes only when something changed them.
  *        HWSMC-Chime (0/1): the helper's charging sound setting, kept here for
  *        the settings pane like HWSMC-HUD (chime-enabled, event 0xC030 + v).
- *        battery-details gains ec-soc-pct (EC 0x9A, the EC's own percentage).
+ *      - 0.4.11 Backlight changes the EC makes around sleep are not sent to the
+ *        helper (no indicator): quiet from "will sleep" until 5 s after the
+ *        wake is complete; the level is still read and published. The unused
+ *        EC 0x9A read is gone (the settings pane shows the VirtualSMC fork's
+ *        ECStateOfCharge, EC 0x98).
  *      - 0.2 "Events": every Huawei event is sent to user-space listeners as
  *        message kHWSMCMessageEvent with the event code as the argument.
  *
@@ -96,7 +100,6 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define EC_LFSV     0xCB   /* 16-bit left fan rpm */
 #define EC_RFSV     0xCD   /* 16-bit right fan rpm */
 #define EC_KBBL     0xE9   /* backlight level 0/1/2, read only (F3 is handled by the EC) */
-#define EC_SOC      0x9A   /* the EC's own state of charge, % (0.4.10, diagnostic) */
 #define EC_STAT2    0x51   /* bit 2 BCHG charging, bit 3 BFCG fully charged (not used by the firmware) */
 #define EC_SCRS     0xB0   /* charge start threshold % */
 #define EC_TCRS     0xB1   /* charge stop threshold % */
@@ -125,7 +128,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.4.10"
+#define HWSMC_VERSION "0.4.11"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -251,7 +254,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.4.10"),
+        parseModuleVersion("0.4.11"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -284,7 +287,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     int32_t  kbdLevel = -1;                   /* 0.4.7: last backlight level seen */
     uint32_t hudEnabled = 1;                  /* 0.4.9: helper's on-screen indicators setting */
     uint32_t chimeEnabled = 1;                /* 0.4.10: helper's charging sound setting */
-    void watchKbdLevel();
+    void watchKbdLevel(bool quiet);
     IOReturn setPerfMode(uint32_t on);
     GlobeMode mode = kGlobeFnTap;
     bool diagnostics = false;
@@ -307,6 +310,9 @@ class HuaweiSMCWMI : public IOHIDEventService {
     int32_t  fnDesired = -1;          /* the state we keep the EC in */
     volatile bool wakePending = false;
     volatile bool wakeEarly = false;
+    volatile bool sleepSoon = false;          /* 0.4.11: "will sleep" seen, no wake yet */
+    uint32_t sleepSoonTicks = 0;              /*   safety: give up after 30 s awake */
+    uint32_t kbdQuietTicks = 0;               /* 0.4.11: no backlight events until 0 */
     uint32_t wakeGraceTicks = 0;
     IONotifier *pmNotifier = nullptr;
     static IOReturn pmHandler(void *target, void *refCon, UInt32 messageType,
@@ -782,8 +788,6 @@ void HuaweiSMCWMI::publishBatteryDetails()
     if (ecRead16(EC_DEC, &w)) { design = w; dictSetNum(d, "design-mah", w); }
     if (ecRead16(EC_FCC, &w)) { full = w;   dictSetNum(d, "full-charge-mah", w); }
     if (ecRead16(EC_CAP, &w)) dictSetNum(d, "remaining-mah", w);
-    uint8_t soc;
-    if (ecRead(EC_SOC, &soc) && soc <= 100) dictSetNum(d, "ec-soc-pct", soc);   /* 0.4.10 */
     if (design && full) dictSetNum(d, "health-pct", (long long)full * 100 / design);
     if (ecRead16(EC_BCT, &w)) dictSetNum(d, "cycles", w);
     if (ecRead16(EC_DEV, &w)) dictSetNum(d, "design-mv", w);
@@ -924,10 +928,14 @@ void HuaweiSMCWMI::sharedTick()
     if (wakeEarly) {
         wakeEarly = false;
         wakeGraceTicks = 20;
+        sleepSoon = false;
+        kbdQuietTicks = 50;
     }
     if (wakePending) {
         wakePending = false;
         wakeGraceTicks = 20;
+        sleepSoon = false;
+        kbdQuietTicks = 50;                      /* 0.4.11: 5 s after the wake is complete */
         cntWakes++;
         lastWakeNs = now;
         chargeArmPending = true;                 /* 0.4.10: re-arm the EC after every wake */
@@ -983,7 +991,9 @@ void HuaweiSMCWMI::sharedTick()
 
     /* 0.4.7: F3 changes the backlight inside the EC with no event: look every
      * 500 ms (one EC byte, on this tick that runs anyway) */
-    if (ec && (tickCount % 5) == 2) watchKbdLevel();
+    if (sleepSoon && ++sleepSoonTicks > 300) sleepSoon = false;   /* sleep didn't happen */
+    if (kbdQuietTicks) kbdQuietTicks--;
+    if (ec && (tickCount % 5) == 2) watchKbdLevel(sleepSoon || kbdQuietTicks > 0 || resumed);
 
     if (diagnostics && (tickCount % 50) == 1)
         publishDiagnostics();
@@ -1405,7 +1415,7 @@ void HuaweiSMCWMI::checkFullCharge()
 }
 
 /* 0.4.7: keyboard backlight level, as the EC keeps it (0 off, 1 low, 2 high) */
-void HuaweiSMCWMI::watchKbdLevel()
+void HuaweiSMCWMI::watchKbdLevel(bool quiet)
 {
     uint8_t b;
     if (!ecRead(EC_KBBL, &b) || b > 2) return;
@@ -1413,7 +1423,7 @@ void HuaweiSMCWMI::watchKbdLevel()
     bool first = kbdLevel < 0;
     kbdLevel = b;
     setProperty("kbd-backlight-level", (unsigned long long)b, 32);
-    if (!first && events) messageClients(kHWSMCMessageEvent, (void *)(uintptr_t)(0xC010 + b), 0);
+    if (!first && !quiet && events) messageClients(kHWSMCMessageEvent, (void *)(uintptr_t)(0xC010 + b), 0);
 }
 
 void HuaweiSMCWMI::applyChargeLimit(bool force)
@@ -1440,7 +1450,12 @@ IOReturn HuaweiSMCWMI::pmHandler(void *target, void *refCon, UInt32 messageType,
 {
     HuaweiSMCWMI *self = static_cast<HuaweiSMCWMI *>(target);
     if (!self) return kIOReturnSuccess;
-    if (messageType == kIOMessageSystemWillPowerOn)
+    if (messageType == kIOMessageSystemWillSleep) {
+        self->sleepSoonTicks = 0;
+        self->sleepSoon = true;                    /* 0.4.11: no backlight events into sleep */
+    } else if (messageType == kIOMessageSystemWillNotSleep)
+        self->sleepSoon = false;
+    else if (messageType == kIOMessageSystemWillPowerOn)
         self->wakeEarly = true;                    /* start the quiet window early */
     else if (messageType == kIOMessageSystemHasPoweredOn)
         self->wakePending = true;                  /* count the wake once */
