@@ -37,6 +37,14 @@
  *        setting, kept here so the sandboxed settings pane can read and change
  *        it (shown as hud-enabled; the helper is told with event 0xC020 + v and
  *        gives its saved value back at each login).
+ *      - 0.4.10 The EC can hold the charge thresholds without enforcing them
+ *        (seen after a restart: right values, battery charged to 100%). The
+ *        custom limit is now written even when the EC already has the values:
+ *        once at startup, once after every wake and on every change you make.
+ *        The 5 s check still writes only when something changed them.
+ *        HWSMC-Chime (0/1): the helper's charging sound setting, kept here for
+ *        the settings pane like HWSMC-HUD (chime-enabled, event 0xC030 + v).
+ *        battery-details gains ec-soc-pct (EC 0x9A, the EC's own percentage).
  *      - 0.2 "Events": every Huawei event is sent to user-space listeners as
  *        message kHWSMCMessageEvent with the event code as the argument.
  *
@@ -88,6 +96,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define EC_LFSV     0xCB   /* 16-bit left fan rpm */
 #define EC_RFSV     0xCD   /* 16-bit right fan rpm */
 #define EC_KBBL     0xE9   /* backlight level 0/1/2, read only (F3 is handled by the EC) */
+#define EC_SOC      0x9A   /* the EC's own state of charge, % (0.4.10, diagnostic) */
 #define EC_STAT2    0x51   /* bit 2 BCHG charging, bit 3 BFCG fully charged (not used by the firmware) */
 #define EC_SCRS     0xB0   /* charge start threshold % */
 #define EC_TCRS     0xB1   /* charge stop threshold % */
@@ -116,7 +125,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.4.9"
+#define HWSMC_VERSION "0.4.10"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -242,7 +251,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.4.9"),
+        parseModuleVersion("0.4.10"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -264,7 +273,8 @@ class HuaweiSMCWMI : public IOHIDEventService {
     int32_t  nvramPending = -1;               /* 0.4.4: limit to save from the tick (kernel context) */
     IORegistryEntry *batteryManager = nullptr;  /* 0.4.6: the fork's SMCBatteryManager (retained) */
     uint64_t bmLastSearchNs = 0;
-    void applyChargeLimit();
+    void applyChargeLimit(bool force = false);
+    bool     chargeArmPending = false;        /* 0.4.10: write once even if unchanged */
     /* 0.4.7: "Charge to Full Now" */
     bool     fullCharge = false;
     uint32_t fullDoneChecks = 0;
@@ -273,6 +283,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     void checkFullCharge();
     int32_t  kbdLevel = -1;                   /* 0.4.7: last backlight level seen */
     uint32_t hudEnabled = 1;                  /* 0.4.9: helper's on-screen indicators setting */
+    uint32_t chimeEnabled = 1;                /* 0.4.10: helper's charging sound setting */
     void watchKbdLevel();
     IOReturn setPerfMode(uint32_t on);
     GlobeMode mode = kGlobeFnTap;
@@ -771,6 +782,8 @@ void HuaweiSMCWMI::publishBatteryDetails()
     if (ecRead16(EC_DEC, &w)) { design = w; dictSetNum(d, "design-mah", w); }
     if (ecRead16(EC_FCC, &w)) { full = w;   dictSetNum(d, "full-charge-mah", w); }
     if (ecRead16(EC_CAP, &w)) dictSetNum(d, "remaining-mah", w);
+    uint8_t soc;
+    if (ecRead(EC_SOC, &soc) && soc <= 100) dictSetNum(d, "ec-soc-pct", soc);   /* 0.4.10 */
     if (design && full) dictSetNum(d, "health-pct", (long long)full * 100 / design);
     if (ecRead16(EC_BCT, &w)) dictSetNum(d, "cycles", w);
     if (ecRead16(EC_DEV, &w)) dictSetNum(d, "design-mv", w);
@@ -917,6 +930,7 @@ void HuaweiSMCWMI::sharedTick()
         wakeGraceTicks = 20;
         cntWakes++;
         lastWakeNs = now;
+        chargeArmPending = true;                 /* 0.4.10: re-arm the EC after every wake */
         IOLog("HuaweiSMC: wake (#%u)\n", cntWakes);
         if (diagnostics) publishDiagnostics();   /* snapshot right after wake */
         changed = true;
@@ -986,7 +1000,10 @@ void HuaweiSMCWMI::sharedTick()
     /* Optional charge control: re-apply every 5 s if something else changed it */
     if (chgStop && (tickCount % 50) == 25) {
         if (fullCharge) checkFullCharge();
-        applyChargeLimit();
+        if (ec) {
+            applyChargeLimit(chargeArmPending);  /* forced once at startup and after each wake */
+            chargeArmPending = false;
+        }
     }
 }
 
@@ -1033,8 +1050,8 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
                 }
                 chgStop = v;                    /* 0 = off: stop enforcing, write nothing */
                 setProperty("charge-control", (unsigned long long)v, 32);
-                if (v) applyChargeLimit();
-                else if (changedLimit) restoreMacOSThresholds();
+                if (v) applyChargeLimit(true);              /* 0.4.10: always a real write */
+                else if (changedLimit) restoreMacOSThresholds();   /* writes unconditionally */
                 if (changedLimit) {
                     /* 0.4.4: NVRAM writes are refused in the caller's context
                      * (System Settings' pane loader isn't privileged): the
@@ -1070,6 +1087,18 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
                 hudEnabled = v;
                 setProperty("hud-enabled", (unsigned long long)v, 32);
                 if (changed && events) messageClients(kHWSMCMessageEvent, (void *)(uintptr_t)(0xC020 + v), 0);
+                cntCtl++;
+            } else ret = kIOReturnBadArgument;
+        }
+        if ((o = d->getObject("HWSMC-Chime"))) {
+            handled = true;
+            OSNumber *n = OSDynamicCast(OSNumber, o);
+            if (n && n->unsigned32BitValue() <= 1) {
+                uint32_t v = n->unsigned32BitValue();
+                bool changed = (v != chimeEnabled);
+                chimeEnabled = v;
+                setProperty("chime-enabled", (unsigned long long)v, 32);
+                if (changed && events) messageClients(kHWSMCMessageEvent, (void *)(uintptr_t)(0xC030 + v), 0);
                 cntCtl++;
             } else ret = kIOReturnBadArgument;
         }
@@ -1268,7 +1297,7 @@ void HuaweiSMCWMI::loadChargeLimitFromNVRAM()
         chgStop = v;
         setProperty("charge-control", (unsigned long long)v, 32);
         setProperty("charge-limit-store", "nvram (restored at boot)");
-        applyChargeLimit();                            /* no-op until EC0 is found; the tick re-applies */
+        chargeArmPending = true;                       /* 0.4.10: the tick writes it once, forced */
         IOLog("HuaweiSMC: charge limit %u%% restored from NVRAM\n", v);
     } else {
         setProperty("charge-limit-store", "none");
@@ -1333,7 +1362,7 @@ void HuaweiSMCWMI::startFullCharge()
     fullCharge = true;
     fullDoneChecks = 0;
     setProperty("charge-to-full", (unsigned long long)1, 32);
-    applyChargeLimit();
+    applyChargeLimit(true);
     IOLog("HuaweiSMC: charging to full once (limit %u%% resumes afterwards)\n", chgStop);
     if (!was && events) messageClients(kHWSMCMessageEvent, (void *)(uintptr_t)0xC002, 0);
 }
@@ -1344,7 +1373,7 @@ void HuaweiSMCWMI::endFullCharge(bool full)
     fullDoneChecks = 0;
     setProperty("charge-to-full", (unsigned long long)0, 32);
     setProperty("charge-to-full-status", full ? "done: battery full" : "ended: unplugged or cancelled");
-    applyChargeLimit();
+    applyChargeLimit(true);
     IOLog("HuaweiSMC: charge to full %s, limit %u%% back on\n", full ? "done" : "ended", chgStop);
     if (events) messageClients(kHWSMCMessageEvent, (void *)(uintptr_t)(full ? 0xC003 : 0xC004), 0);
 }
@@ -1387,7 +1416,7 @@ void HuaweiSMCWMI::watchKbdLevel()
     if (!first && events) messageClients(kHWSMCMessageEvent, (void *)(uintptr_t)(0xC010 + b), 0);
 }
 
-void HuaweiSMCWMI::applyChargeLimit()
+void HuaweiSMCWMI::applyChargeLimit(bool force)
 {
     if (!ec || chgStop < 50 || chgStop > 100) return;
     uint8_t wantStop = (uint8_t)chgStop;
@@ -1395,14 +1424,14 @@ void HuaweiSMCWMI::applyChargeLimit()
     if (fullCharge) { wantStart = 95; wantStop = 100; }   /* 0.4.7: Huawei's fixed-full setting */
     uint8_t curStart, curStop;
     if (!ecRead(EC_SCRS, &curStart) || !ecRead(EC_TCRS, &curStop)) return;
-    if (curStart == wantStart && curStop == wantStop) return;
+    if (!force && curStart == wantStart && curStop == wantStop) return;
     if (ecWrite(EC_SCRS, wantStart) && ecWrite(EC_TCRS, wantStop)) {
         cntChgApply++;
         setProperty("charge-reapplied", (unsigned long long)cntChgApply, 32);
         setProperty("charge-start-pct", (unsigned long long)wantStart, 32);
         setProperty("charge-stop-pct",  (unsigned long long)wantStop, 32);
-        IOLog("HuaweiSMC: charge limit %u/%u applied (was %u/%u)\n",
-              wantStart, wantStop, curStart, curStop);
+        IOLog("HuaweiSMC: charge limit %u/%u %s (was %u/%u)\n", wantStart, wantStop,
+              force ? "written (re-armed)" : "applied", curStart, curStop);
     }
 }
 
@@ -1468,6 +1497,7 @@ bool HuaweiSMCWMI::start(IOService *provider)
     setProperty("charge-control", (unsigned long long)0, 32);
     setProperty("charge-to-full", (unsigned long long)0, 32);
     setProperty("hud-enabled", (unsigned long long)1, 32);
+    setProperty("chime-enabled", (unsigned long long)1, 32);
     loadChargeLimitFromNVRAM();
     if (smcEnabled) {
         setupSmcKeys();

@@ -76,6 +76,10 @@ Everything else is set from System Settings → HuaweiSMC, or with `hwsmc`.
   through Huawei's own WMI method. F3 changes it.
 - **Fans** can only be read: the firmware has no fan-control interface.
 - **Custom charge limit** overrides macOS's own charge limit while it is on.
+- The EC can keep the charge thresholds without enforcing them after a restart
+  or sleep. HuaweiSMC therefore rewrites its custom limit at startup, after
+  every wake and on every change. macOS's own limit is re-armed by
+  [brkbrlz16/VirtualSMC](https://github.com/brkbrlz16/VirtualSMC).
 
 ## Build
 
