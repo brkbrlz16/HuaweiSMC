@@ -49,6 +49,11 @@
  *        wake is complete; the level is still read and published. The unused
  *        EC 0x9A read is gone (the settings pane shows the VirtualSMC fork's
  *        ECStateOfCharge, EC 0x98).
+ *      - 0.4.12 The EC lights the keyboard at high for a moment on every wake,
+ *        then goes back to the saved level. That could land after the 5 s
+ *        quiet window but before macOS finished waking, so the quiet now
+ *        lasts from "will power on" until 5 s after the wake is complete, and
+ *        a change seen while quiet keeps it quiet 2 s longer.
  *      - 0.2 "Events": every Huawei event is sent to user-space listeners as
  *        message kHWSMCMessageEvent with the event code as the argument.
  *
@@ -128,7 +133,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.4.11"
+#define HWSMC_VERSION "0.4.12"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -254,7 +259,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.4.11"),
+        parseModuleVersion("0.4.12"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -313,6 +318,8 @@ class HuaweiSMCWMI : public IOHIDEventService {
     volatile bool sleepSoon = false;          /* 0.4.11: "will sleep" seen, no wake yet */
     uint32_t sleepSoonTicks = 0;              /*   safety: give up after 30 s awake */
     uint32_t kbdQuietTicks = 0;               /* 0.4.11: no backlight events until 0 */
+    volatile bool waking = false;             /* 0.4.12: "will power on" seen, wake not complete */
+    uint32_t wakingTicks = 0;                 /*   safety: give up after 60 s */
     uint32_t wakeGraceTicks = 0;
     IONotifier *pmNotifier = nullptr;
     static IOReturn pmHandler(void *target, void *refCon, UInt32 messageType,
@@ -929,12 +936,15 @@ void HuaweiSMCWMI::sharedTick()
         wakeEarly = false;
         wakeGraceTicks = 20;
         sleepSoon = false;
+        waking = true;                           /* 0.4.12: quiet until the wake is complete */
+        wakingTicks = 0;
         kbdQuietTicks = 50;
     }
     if (wakePending) {
         wakePending = false;
         wakeGraceTicks = 20;
         sleepSoon = false;
+        waking = false;
         kbdQuietTicks = 50;                      /* 0.4.11: 5 s after the wake is complete */
         cntWakes++;
         lastWakeNs = now;
@@ -991,9 +1001,10 @@ void HuaweiSMCWMI::sharedTick()
 
     /* 0.4.7: F3 changes the backlight inside the EC with no event: look every
      * 500 ms (one EC byte, on this tick that runs anyway) */
-    if (sleepSoon && ++sleepSoonTicks > 300) sleepSoon = false;   /* sleep didn't happen */
+    if (sleepSoon && ++sleepSoonTicks > 1200) sleepSoon = false;  /* sleep didn't happen (2 min) */
+    if (waking && ++wakingTicks > 600) waking = false;            /* wake never completed (60 s) */
     if (kbdQuietTicks) kbdQuietTicks--;
-    if (ec && (tickCount % 5) == 2) watchKbdLevel(sleepSoon || kbdQuietTicks > 0 || resumed);
+    if (ec && (tickCount % 5) == 2) watchKbdLevel(sleepSoon || waking || kbdQuietTicks > 0 || resumed);
 
     if (diagnostics && (tickCount % 50) == 1)
         publishDiagnostics();
@@ -1423,6 +1434,7 @@ void HuaweiSMCWMI::watchKbdLevel(bool quiet)
     bool first = kbdLevel < 0;
     kbdLevel = b;
     setProperty("kbd-backlight-level", (unsigned long long)b, 32);
+    if (quiet && !first && kbdQuietTicks < 20) kbdQuietTicks = 20;   /* 0.4.12: let it settle */
     if (!first && !quiet && events) messageClients(kHWSMCMessageEvent, (void *)(uintptr_t)(0xC010 + b), 0);
 }
 
