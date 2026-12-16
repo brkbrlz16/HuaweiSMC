@@ -19,7 +19,7 @@ project **[HuaweiSMCGUI](https://github.com/brkbrlz16/HuaweiSMCGUI)**.
 - **Fn-lock** follows *Use F1, F2, etc. keys as standard function keys*
 - **Huawei hotkeys** passed to the helper: mic mute (F7), airplane mode (F9),
   Huawei key (F10), performance mode (Fn+P), slow charger
-- **Fans and temperatures** as SMC keys (`F0Ac`, `F1Ac`, `TM0P`, `Tm0P`), plus
+- **Fans and temperatures** as SMC keys (`F0Ac`, `F1Ac`, `F0Tg`, `F1Tg`, `TM0P`, `Tm0P`), plus
   battery power (`PPBR`), for apps such as Stats or iStat Menus
 - **Charging**: optional custom charge limit (kept in NVRAM, applied from
   boot), *Charge to Full Once*, charger wattage and port

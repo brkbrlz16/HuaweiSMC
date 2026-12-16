@@ -54,6 +54,9 @@
  *        quiet window but before macOS finished waking, so the quiet now
  *        lasts from "will power on" until 5 s after the wake is complete, and
  *        a change seen while quiet keeps it quiet 2 s longer.
+ *      - 0.4.13 Fan keys are 'flt ' like on T2 MacBooks (powermetrics read the
+ *        old fpe2 values as tiny floats), and F0Tg/F1Tg (target = current
+ *        speed) and F0Md/F1Md (0 = auto) are added, all read-only.
  *      - 0.2 "Events": every Huawei event is sent to user-space listeners as
  *        message kHWSMCMessageEvent with the event code as the argument.
  *
@@ -133,7 +136,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.4.12"
+#define HWSMC_VERSION "0.4.13"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -193,7 +196,7 @@ protected:
     SMC_RESULT readAccess() override {
         markSmcRead();
         uint32_t rpm = atomic_load_explicit(&gFanRpm[index], memory_order_relaxed);
-        *reinterpret_cast<uint16_t *>(data) = VirtualSMCAPI::encodeIntFp(SmcKeyTypeFpe2, (uint16_t)rpm);
+        *reinterpret_cast<uint32_t *>(data) = VirtualSMCAPI::encodeFlt((float)rpm);   /* 0.4.13: flt */
         return SmcSuccess;
     }
 public:
@@ -259,7 +262,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.4.12"),
+        parseModuleVersion("0.4.13"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -1191,9 +1194,11 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
 
 /* SMC keys (sorted afterwards, as VirtualSMC requires):
  *   FNum  ui8   2
- *   F0Ac  fpe2  left fan rpm     F1Ac  fpe2  right fan rpm
- *   F0Mn  fpe2  0                F1Mn  fpe2  0      (the fans can stop)
- *   F0Mx  fpe2  FanMaxRPMLeft    F1Mx  fpe2  FanMaxRPMRight
+ *   F0Ac  flt   left fan rpm     F1Ac  flt   right fan rpm
+ *   F0Mn  flt   0                F1Mn  flt   0      (the fans can stop)
+ *   F0Mx  flt   FanMaxRPMLeft    F1Mx  flt   FanMaxRPMRight
+ *   F0Tg  flt   = F0Ac           F1Tg  flt   = F1Ac (the EC sets the speed)
+ *   F0Md  ui8   0 (auto)         F1Md  ui8   0
  *   TM0P  sp78  DDR (EC 0x17)    Tm0P  sp78  mainboard (EC 0x19)
  *   PPBR  flt  battery power (W, 0.4)
  * CPU (TC*), battery (TB*) and GPU temperatures are left to the plugins
@@ -1207,11 +1212,15 @@ void HuaweiSMCWMI::setupSmcKeys()
     for (uint8_t i = 0; i < 2; i++) {
         char d = (char)('0' + i);
         addKey(SMC_MAKE_IDENTIFIER('F', d, 'A', 'c'), vsmcPlugin.data,
-               valueWithFp(0, SmcKeyTypeFpe2, new HWFanKey(i)));
+               valueWithFlt(0, new HWFanKey(i)));
+        addKey(SMC_MAKE_IDENTIFIER('F', d, 'M', 'd'), vsmcPlugin.data,
+               valueWithUint8(0, nullptr, SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
         addKey(SMC_MAKE_IDENTIFIER('F', d, 'M', 'n'), vsmcPlugin.data,
-               valueWithFp(0, SmcKeyTypeFpe2, nullptr, SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
+               valueWithFlt(0, nullptr, SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
         addKey(SMC_MAKE_IDENTIFIER('F', d, 'M', 'x'), vsmcPlugin.data,
-               valueWithFp(fanMaxRpm[i], SmcKeyTypeFpe2, nullptr, SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
+               valueWithFlt((float)fanMaxRpm[i], nullptr, SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
+        addKey(SMC_MAKE_IDENTIFIER('F', d, 'T', 'g'), vsmcPlugin.data,
+               valueWithFlt(0, new HWFanKey(i)));
     }
     /* 0.4: PPBR battery power in W (+ = drawn from the battery). 0.4.1: PDTR
      * and PSTR removed until a real charger input reading is found. */
