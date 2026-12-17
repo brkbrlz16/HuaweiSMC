@@ -57,6 +57,12 @@
  *      - 0.4.13 Fan keys are 'flt ' like on T2 MacBooks (powermetrics read the
  *        old fpe2 values as tiny floats), and F0Tg/F1Tg (target = current
  *        speed) and F0Md/F1Md (0 = auto) are added, all read-only.
+ *      - 0.4.14 Keys powermetrics asks for, with the types and idle values of
+ *        real T2 MacBooks (VirtualSMC's MacBookPro15,x/16,x dumps): QCLV,
+ *        QILV (thermal levels), SPHT, SPH0 (prochot state and count), MSAc,
+ *        MSAg, MSAf (average power limits) = 0, and MSXA = "MSAf". No live
+ *        source exists for them here; 0 is what a real Mac reports when
+ *        nothing is throttling.
  *      - 0.2 "Events": every Huawei event is sent to user-space listeners as
  *        message kHWSMCMessageEvent with the event code as the argument.
  *
@@ -136,7 +142,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.4.13"
+#define HWSMC_VERSION "0.4.14"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -262,7 +268,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.4.13"),
+        parseModuleVersion("0.4.14"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -1201,6 +1207,8 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
  *   F0Md  ui8   0 (auto)         F1Md  ui8   0
  *   TM0P  sp78  DDR (EC 0x17)    Tm0P  sp78  mainboard (EC 0x19)
  *   PPBR  flt  battery power (W, 0.4)
+ *   QCLV, QILV  ui8   0     SPHT, SPH0  ui16  0     (0.4.14, real-Mac idle values)
+ *   MSAc, MSAg  fp88  0     MSAf  fp6a  0     MSXA  ch8*  "MSAf"
  * CPU (TC*), battery (TB*) and GPU temperatures are left to the plugins
  * that already publish them (AMDRyzenCPUPowerManagement, SMCBatteryManager,
  * SMCRadeonSensors). */
@@ -1229,6 +1237,18 @@ void HuaweiSMCWMI::setupSmcKeys()
            valueWithSp(0, SmcKeyTypeSp78, new HWTempKey(0)));
     addKey(SMC_MAKE_IDENTIFIER('T','m','0','P'), vsmcPlugin.data,
            valueWithSp(0, SmcKeyTypeSp78, new HWTempKey(1)));
+    /* 0.4.14: keys powermetrics asks for, as on real T2 MacBooks (read-only) */
+    const SMC_KEY_ATTRIBUTES ro = SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ;
+    addKey(SMC_MAKE_IDENTIFIER('Q','C','L','V'), vsmcPlugin.data, valueWithUint8(0, nullptr, ro));
+    addKey(SMC_MAKE_IDENTIFIER('Q','I','L','V'), vsmcPlugin.data, valueWithUint8(0, nullptr, ro));
+    addKey(SMC_MAKE_IDENTIFIER('S','P','H','T'), vsmcPlugin.data, valueWithUint16(0, nullptr, ro));
+    addKey(SMC_MAKE_IDENTIFIER('S','P','H','0'), vsmcPlugin.data, valueWithUint16(0, nullptr, ro));
+    addKey(SMC_MAKE_IDENTIFIER('M','S','A','c'), vsmcPlugin.data, valueWithFp(0, SmcKeyTypeFp88, nullptr, ro));
+    addKey(SMC_MAKE_IDENTIFIER('M','S','A','g'), vsmcPlugin.data, valueWithFp(0, SmcKeyTypeFp88, nullptr, ro));
+    addKey(SMC_MAKE_IDENTIFIER('M','S','A','f'), vsmcPlugin.data, valueWithFp(0, SmcKeyTypeFp6a, nullptr, ro));
+    static const SMC_DATA msxa[4] = { 'M', 'S', 'A', 'f' };
+    addKey(SMC_MAKE_IDENTIFIER('M','S','X','A'), vsmcPlugin.data,
+           valueWithData(msxa, sizeof(msxa), SmcKeyTypeCh8s, nullptr, ro));
     qsort(const_cast<VirtualSMCKeyValue *>(vsmcPlugin.data.data()), vsmcPlugin.data.size(),
           sizeof(VirtualSMCKeyValue), VirtualSMCKeyValue::compare);
     setProperty("smc-keys", (unsigned long long)vsmcPlugin.data.size(), 32);
