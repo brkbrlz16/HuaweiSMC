@@ -28,6 +28,9 @@ project **[HuaweiSMCGUI](https://github.com/brkbrlz16/HuaweiSMCGUI)**.
 - **Battery details**: capacity, health, cycles, cell voltages, manufacture
   date, serial
 - **Performance mode** through Huawei's own firmware method (as PC Manager does)
+- **CPU Tuning relay**: passes the settings pane's CPU Tuning requests to
+  HuaweiSMCGUI's root service, which applies them through DrogaBox's
+  AMDRyzenCPUPowerManagement kext
 
 ## Requirements
 

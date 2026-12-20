@@ -63,6 +63,16 @@
  *        MSAg, MSAf (average power limits) = 0, and MSXA = "MSAf". No live
  *        source exists for them here; 0 is what a real Mac reports when
  *        nothing is throttling.
+ *      - 0.5.0 CPU tuning relay. The settings pane can't talk to the AMD
+ *        kext (it runs sandboxed, and the AMD kext takes writes from root
+ *        only), so requests go through here to HuaweiSMC's root process
+ *        (hwsmc-cpud): HWSMC-CPURequest (a JSON string) is queued in
+ *        "cpu-requests" (16 at most) and announced as event 0xC200; the
+ *        root process handles them and removes them with
+ *        HWSMC-CPURequestDone n. It publishes its state with HWSMC-CPUStatus
+ *        (a JSON string) as "cpu-status", for the pane to read. Only root may
+ *        set those two; anyone may queue a request (the root process checks
+ *        and clamps every value).
  *      - 0.2 "Events": every Huawei event is sent to user-space listeners as
  *        message kHWSMCMessageEvent with the event code as the argument.
  *
@@ -79,6 +89,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/IOUserClient.h>         /* clientHasPrivilege (0.5.0) */
 #include <IOKit/pwr_mgt/RootDomain.h>      /* registerPrioritySleepWakeInterest */
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <IOKit/IODeviceTreeSupport.h>   /* gIODTPlane (NVRAM) */
@@ -142,7 +153,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.4.14"
+#define HWSMC_VERSION "0.5.0"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -268,7 +279,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.4.14"),
+        parseModuleVersion("0.5.0"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -313,6 +324,9 @@ class HuaweiSMCWMI : public IOHIDEventService {
     int32_t  macFKeyMode = -1;        /* last HIDFKeyMode seen from macOS */
     CallStat stats[MAX_STATS] = {};
     IOLock  *statLock = nullptr;
+    IOLock  *cpuLock = nullptr;               /* 0.5.0: guards cpuQueue */
+    OSArray *cpuQueue = nullptr;              /* 0.5.0: pending CPU tuning requests */
+    void publishCpuQueue();
     uint32_t nStats = 0;
     uint32_t cntWakes = 0;
     uint64_t lastWakeNs = 0;
@@ -1037,6 +1051,13 @@ void HuaweiSMCWMI::sharedTick()
     }
 }
 
+/* 0.5.0: publishes a copy of the CPU request queue (call with cpuLock held) */
+void HuaweiSMCWMI::publishCpuQueue()
+{
+    OSArray *copy = cpuQueue ? OSArray::withArray(cpuQueue) : OSArray::withCapacity(1);
+    if (copy) { setProperty("cpu-requests", copy); copy->release(); }
+}
+
 /* User space (hwsmc tool / helper) sets controls through setProperties. */
 IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
 {
@@ -1140,6 +1161,53 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
                                            (void *)(uintptr_t)(0xC100 + n->unsigned32BitValue()), 0);
                 else ret = kIOReturnNotReady;
             } else ret = kIOReturnBadArgument;
+        }
+        if ((o = d->getObject("HWSMC-CPURequest"))) {
+            /* 0.5.0: queued for the root process (hwsmc-cpud) */
+            handled = true;
+            OSString *str = OSDynamicCast(OSString, o);
+            if (!str || str->getLength() == 0 || str->getLength() > 16384 || !cpuQueue || !cpuLock) {
+                ret = kIOReturnBadArgument;
+            } else {
+                bool queued = false;
+                IOLockLock(cpuLock);
+                if (cpuQueue->getCount() < 16) {
+                    OSString *copy = OSString::withString(str);
+                    if (copy) { queued = cpuQueue->setObject(copy); copy->release(); }
+                    publishCpuQueue();
+                }
+                IOLockUnlock(cpuLock);
+                if (!queued) ret = kIOReturnNoSpace;
+                else if (events) messageClients(kHWSMCMessageEvent, (void *)(uintptr_t)0xC200, 0);
+            }
+        }
+        if ((o = d->getObject("HWSMC-CPURequestDone"))) {
+            /* 0.5.0: the root process removes the requests it has handled */
+            handled = true;
+            OSNumber *n = OSDynamicCast(OSNumber, o);
+            if (!IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator)) {
+                ret = kIOReturnNotPrivileged;
+            } else if (!n || !cpuQueue || !cpuLock) {
+                ret = kIOReturnBadArgument;
+            } else {
+                IOLockLock(cpuLock);
+                uint32_t k = n->unsigned32BitValue();
+                while (k-- > 0 && cpuQueue->getCount() > 0) cpuQueue->removeObject(0);
+                publishCpuQueue();
+                IOLockUnlock(cpuLock);
+            }
+        }
+        if ((o = d->getObject("HWSMC-CPUStatus"))) {
+            /* 0.5.0: the root process's state, for the settings pane */
+            handled = true;
+            OSString *str = OSDynamicCast(OSString, o);
+            if (!IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator)) {
+                ret = kIOReturnNotPrivileged;
+            } else if (!str || str->getLength() > 65536) {
+                ret = kIOReturnBadArgument;
+            } else {
+                setProperty("cpu-status", str);
+            }
         }
         if ((o = d->getObject("HWSMC-FnPriority"))) {
             /* 0.4: PC Manager's "Prioritise functions / hotkeys" (FNMD, EC 0x04
@@ -1514,6 +1582,9 @@ bool HuaweiSMCWMI::start(IOService *provider)
     dev = OSDynamicCast(IOACPIPlatformDevice, provider);
     if (!dev) return false;
     statLock = IOLockAlloc();
+    cpuLock = IOLockAlloc();
+    cpuQueue = OSArray::withCapacity(16);
+    publishCpuQueue();                         /* an empty queue tells the pane 0.5.0 is here */
 
     setProperty("build", HWSMC_VERSION);
 
@@ -1583,6 +1654,8 @@ void HuaweiSMCWMI::free()
     if (batteryManager) { batteryManager->release(); batteryManager = nullptr; }
     if (ec) { ec->release(); ec = nullptr; }
     if (statLock) { IOLockFree(statLock); statLock = nullptr; }
+    if (cpuQueue) { cpuQueue->release(); cpuQueue = nullptr; }
+    if (cpuLock) { IOLockFree(cpuLock); cpuLock = nullptr; }
     super::free();
 }
 
