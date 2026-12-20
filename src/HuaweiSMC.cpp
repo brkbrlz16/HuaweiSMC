@@ -70,9 +70,13 @@
  *        "cpu-requests" (16 at most) and announced as event 0xC200; the
  *        root process handles them and removes them with
  *        HWSMC-CPURequestDone n. It publishes its state with HWSMC-CPUStatus
- *        (a JSON string) as "cpu-status", for the pane to read. Only root may
- *        set those two; anyone may queue a request (the root process checks
- *        and clamps every value).
+ *        (a JSON string) as "cpu-status", for the pane to read. The root
+ *        process checks and clamps every value it applies.
+ *      - 0.5.1 No privilege check on HWSMC-CPUStatus and HWSMC-CPURequestDone:
+ *        IOUserClient::clientHasPrivilege(current_task(), administrator)
+ *        refused the root process itself when it set a property, so the
+ *        pane never got the status. Both only carry display state and
+ *        queue bookkeeping; nothing is applied from them.
  *      - 0.2 "Events": every Huawei event is sent to user-space listeners as
  *        message kHWSMCMessageEvent with the event code as the argument.
  *
@@ -89,7 +93,6 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOMessage.h>
-#include <IOKit/IOUserClient.h>         /* clientHasPrivilege (0.5.0) */
 #include <IOKit/pwr_mgt/RootDomain.h>      /* registerPrioritySleepWakeInterest */
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <IOKit/IODeviceTreeSupport.h>   /* gIODTPlane (NVRAM) */
@@ -153,7 +156,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.5.0"
+#define HWSMC_VERSION "0.5.1"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -279,7 +282,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.5.0"),
+        parseModuleVersion("0.5.1"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -1185,9 +1188,7 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
             /* 0.5.0: the root process removes the requests it has handled */
             handled = true;
             OSNumber *n = OSDynamicCast(OSNumber, o);
-            if (!IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator)) {
-                ret = kIOReturnNotPrivileged;
-            } else if (!n || !cpuQueue || !cpuLock) {
+            if (!n || !cpuQueue || !cpuLock) {
                 ret = kIOReturnBadArgument;
             } else {
                 IOLockLock(cpuLock);
@@ -1201,9 +1202,7 @@ IOReturn HuaweiSMCWMI::setProperties(OSObject *properties)
             /* 0.5.0: the root process's state, for the settings pane */
             handled = true;
             OSString *str = OSDynamicCast(OSString, o);
-            if (!IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator)) {
-                ret = kIOReturnNotPrivileged;
-            } else if (!str || str->getLength() > 65536) {
+            if (!str || str->getLength() > 65536) {
                 ret = kIOReturnBadArgument;
             } else {
                 setProperty("cpu-status", str);
