@@ -28,10 +28,19 @@ project **[HuaweiSMCGUI](https://github.com/brkbrlz16/HuaweiSMCGUI)**.
 - **Battery details**: capacity, health, cycles, cell voltages, manufacture
   date, serial
 - **Performance mode** through Huawei's own firmware method (as PC Manager does)
-- **Shutdown and wake log** (0.6.0, measuring only): the EC's own log of
-  shutdowns and wakes, read once at startup, and a record of the last 8 wakes
-  (dark wakes included) with the GPIO pins, ACPI status, the USB controllers'
-  wake signals and macOS's wake type and reason. `hwsmc log` prints both. The codes' meanings aren't known yet.
+- **Wake causes** (0.7.0): after sleep, the kext asks the laptop's embedded
+  controller (EC) what woke it and gives macOS the name if it has none
+  (`PWRB`, `EC.LidOpen`, `XHC0`, `XHC1`). The screen lights up by itself for the
+  power button, and for the fingerprint reader when no other device is in a
+  bottom USB port. Other wakes are left to macOS, so a dropped Bluetooth
+  connection stays dark. Unclear causes stay blank. No polling: it runs only
+  after a wake.
+- **Shutdown and wake log**: the EC's own log, read once at startup, and the
+  last 8 wakes (dark wakes included). `hwsmc log` prints both. The EC's clock
+  runs slow, so its times are rough.
+- Switches in `Info.plist`: `WakeScreen` (lighting the screen), `ECLog`
+  (reading the EC's log; without it no cause can be found) and `WakeRecord`
+  (all of the wake part, in the `PowerButton` section)
 - **CPU Tuning relay**: passes the settings pane's CPU Tuning requests to
   HuaweiSMCGUI's root service, which applies them through DrogaBox's
   AMDRyzenCPUPowerManagement kext

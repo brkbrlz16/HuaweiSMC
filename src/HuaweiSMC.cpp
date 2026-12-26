@@ -83,12 +83,20 @@
  *        entry writes its number to the EC as Huawei's GLOG does, so the
  *        newest entry is read twice first; if that changes the log, reading
  *        stops for good. "wake-record" keeps the last 8 wakes, dark wakes
- *        included ("WakeRecord" in the PowerButton personality): GPIO pins
- *        and ACPI status at sleep and at the first moment of the wake, and
- *        the wake type and reason macOS has by then. Taken in macOS's own
- *        platform hooks (IOPlatformSleepAction, IOPlatformActiveAction and
- *        IOPlatformWakeAction). 5 s later also which USB controller raised a
- *        wake signal, as Apple's PCI driver noted it (IOPCIPMCSState). The GPIO and ACPI registers are only read.
+ *        included.
+ *      - 0.7.0 What woke the laptop, and the screen for the wakes that need it.
+ *        0.6.0's records showed that the EC gives each wake a code: 0x03 power
+ *        button, 0x20 lid, 0x04 USB (Bluetooth and the fingerprint reader).
+ *        After a wake the newest EC entry is read on the existing tick. For
+ *        0x04 the USB controllers tell which one it was: their GPIO pins, read
+ *        at sleep and at the first moment of the wake, and the PCI power
+ *        status Apple's PCI driver keeps (IOPCIPMCSState). For the power
+ *        button, and for the fingerprint reader when nothing else is on its
+ *        controller, the display is told about user activity, as a key press
+ *        does ("WakeScreen" in Info.plist turns that off). An empty "Wake
+ *        Reason" is filled in: PWRB, EC.LidOpen, XHC0 or XHC1. Without clear
+ *        evidence nothing is named and the screen is left to macOS.
+ *        "WakeRecord" = false turns all of this off. The pins are only read.
  *      - 0.2 "Events": every Huawei event is sent to user-space listeners as
  *        message kHWSMCMessageEvent with the event code as the argument.
  *
@@ -178,7 +186,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.6.0"
+#define HWSMC_VERSION "0.7.0"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -187,56 +195,61 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define IDLE_MS   100           /* poll interval while the button is up  */
 #define HELD_MS   20            /* poll interval while the button is down */
 
-/* ---------------- 0.6.0: wake record ----------------
- * HuaweiSMCPowerButton has the GPIO registers mapped, so it takes the
- * snapshots; HuaweiSMCWMI turns them into "wake-record" on the shared tick. */
-
-#define ACPI_PM1_STS  0x400     /* from the FADT; only read */
-#define ACPI_GPE0_STS 0x420
+/* ---------------- 0.6.0 / 0.7.0: wake causes ----------------
+ * HuaweiSMCPowerButton has the GPIO registers mapped and macOS's sleep and
+ * wake hooks, so it takes the snapshots; HuaweiSMCWMI works out the cause on
+ * the shared tick. */
 
 struct WakeSnap {
-    HwState before, after;
-    char    type[24], reason[64];       /* macOS's, at the wake hook */
+    uint32_t pinBefore[2], pinAfter[2];     /* XHC0, XHC1 */
+    bool     beforeOk, afterOk;
+    uint32_t readers, others;               /* on XHC1 at sleep */
 };
 static WakeSnap gSnap;
-static _Atomic(uint32_t) gSnapSeq;      /* +1 after every wake hook */
+static _Atomic(uint32_t) gSnapSeq;          /* +1 at every wake */
 static volatile uint32_t *gPins = nullptr;
 static bool gWakeRecordOn = false;
 
-static inline uint16_t portRead16(uint16_t port)
+/* XHC0 and XHC1, and the PCI power status each had when the laptop went to
+ * sleep. macOS writes a new object after the wake, so a different one means
+ * the value belongs to this wake. */
+static IOService *volatile gUsbCtl[2];
+static OSObject  *volatile gUsbOld[2];
+
+/* USB devices on XHC1, kept up to date by macOS's own notifications */
+#define USB_TRACK 16
+static IOLock    *gUsbLock = nullptr;
+static struct { IOService *svc; bool reader; } gXhc1Dev[USB_TRACK];
+static _Atomic(uint32_t) gXhc1Readers, gXhc1Others;
+
+#define kUsbStateKey "IOPCIPMCSState"
+
+/* Runs just before sleep, as a normal thread */
+static void snapAtSleep()
 {
-    uint16_t v;
-    asm volatile("inw %1, %0" : "=a"(v) : "Nd"(port));
-    return v;
+    gSnap.afterOk = false;
+    volatile uint32_t *p = gPins;
+    gSnap.beforeOk = p != nullptr;
+    if (p) { gSnap.pinBefore[0] = p[PIN_XHC0]; gSnap.pinBefore[1] = p[PIN_XHC1]; }
+    gSnap.readers = atomic_load_explicit(&gXhc1Readers, memory_order_relaxed);
+    gSnap.others  = atomic_load_explicit(&gXhc1Others, memory_order_relaxed);
+    for (int i = 0; i < 2; i++) {
+        IOService *c = gUsbCtl[i];
+        if (!c) continue;
+        OSObject *n = c->copyProperty(kUsbStateKey), *old = gUsbOld[i];
+        gUsbOld[i] = n;
+        if (old) old->release();
+    }
 }
 
-static inline uint32_t portRead32(uint16_t port)
-{
-    uint32_t v;
-    asm volatile("inl %1, %0" : "=a"(v) : "Nd"(port));
-    return v;
-}
-
-/* Runs in the first moments of a wake, with interrupts off: reads only. */
-static void readHwState(HwState *h)
+/* Runs in the first moments of a wake, with interrupts off: two register
+ * reads into static memory and nothing else */
+static void snapAtWake()
 {
     volatile uint32_t *p = gPins;
-    h->valid = false;
-    if (!p) return;
-    for (uint32_t i = 0; i < 6; i++) h->wakeMap[i] = h->intMap[i] = 0;
-    for (uint32_t pin = 0; pin < WR_PINS; pin++) {
-        if (pin == 63) continue;                /* the master register */
-        uint32_t r = p[pin];
-        if (r == 0xFFFFFFFFu) continue;         /* nothing there */
-        if (r & PIN_WAKE_STS) h->wakeMap[pin >> 5] |= 1u << (pin & 31);
-        if (r & PIN_INT_STS)  h->intMap[pin >> 5]  |= 1u << (pin & 31);
-        if (pin == 0x00) h->button = r;
-        if (pin == 0x3A) h->xhc0 = r;
-        if (pin == 0x3B) h->xhc1 = r;
-    }
-    h->pm1 = portRead16(ACPI_PM1_STS);
-    h->gpe = portRead32(ACPI_GPE0_STS);
-    h->valid = true;
+    if (p) { gSnap.pinAfter[0] = p[PIN_XHC0]; gSnap.pinAfter[1] = p[PIN_XHC1]; }
+    gSnap.afterOk = p != nullptr;
+    atomic_fetch_add_explicit(&gSnapSeq, 1, memory_order_release);
 }
 
 /* macOS's "Wake Type" / "Wake Reason" as text */
@@ -252,20 +265,26 @@ static void rootDomainText(const char *key, char *out, size_t len)
 }
 
 struct WakeRec {
-    uint32_t number = 0;
-    uint64_t when = 0;                  /* seconds since 1970 */
-    int64_t  asleepS = 0;
-    bool     hooks = false;             /* false: the hooks didn't run, registers read later */
-    WakeSnap snap = {};
-    char     typeLater[24] = {}, reasonLater[64] = {};
-    int8_t   lidOpen = -1;
-    uint8_t  code[2] = {0, 0};
-    uint32_t codeTs = 0;
-    bool     codeOk = false;
-    int32_t  usb[2] = {-1, -1};         /* XHC0, XHC1: PCI power status at the wake, -1 unknown */
-    bool     ecDone = false;
-    uint8_t  nEc = 0;
-    EcEntry  ec[EC_LOG_WAKE];
+    uint32_t  number = 0;
+    uint64_t  when = 0;                 /* seconds since 1970 */
+    int64_t   asleepS = 0;
+    bool      hooks = false;            /* false: macOS didn't call the hooks, no pins */
+    WakeSnap  snap = {};
+    WakeCause cause = WakePending;
+    uint8_t   ecCode = 0;               /* the EC's code, once it is sure to be this wake's */
+    bool      ecOld = false;            /* the newest entry was from another time */
+    uint8_t   ecOldNo = 0;
+    int32_t   usb[2] = {-1, -1};        /* PCI power status of XHC0, XHC1 at the wake, -1 unknown */
+    uint32_t  decidedMs = 0;
+    bool      named = false, lit = false, litTwice = false, noDisplay = false;
+    char      typeLater[24] = {}, reasonLater[64] = {};
+    int8_t    lidOpen = -1;
+    uint8_t   code[2] = {0, 0};
+    uint32_t  codeTs = 0;
+    bool      codeOk = false;
+    bool      ecDone = false;
+    uint8_t   nEc = 0;
+    EcEntry   ec[EC_LOG_WAKE];          /* newest first */
 };
 
 /* ---------------- Huawei WMI event codes (from _WED) ---------------- */
@@ -385,7 +404,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.6.0"),
+        parseModuleVersion("0.7.0"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -489,18 +508,29 @@ class HuaweiSMCWMI : public IOHIDEventService {
     bool     ecClockOk = false;
     WakeRec  wakes[WR_KEEP];                  /* newest first */
     uint32_t nWakes = 0, wakeNumber = 0;
-    uint32_t seenSeq = 0, wakeWait = 0, wakeAge = 0;
+    uint32_t seenSeq = 0, wakeWait = 0;
+    uint64_t wakeNs = 0;                      /* uptime when the last wake was noticed */
     int64_t  lastGapNs = 0;
-    bool     gapKnown = false, wakeOpen = false, wakeFetching = false;
+    bool     gapKnown = false, wakeOpen = false, wakeFetching = false, wakeLast = false;
+    bool     wakeScreen = true;               /* 0.7.0: WakeScreen in Info.plist */
+    IOService *wrangler = nullptr;            /* the display's power manager */
+    IONotifier *usbAdded = nullptr, *usbGone = nullptr;
     bool ecTime(uint8_t reg, uint32_t *v);
-    void readEcClock();
+    bool readEcClock(uint32_t *now = nullptr);
     void ecLogTick();
     void publishEcLog();
     void publishBootCodes();
     void wakeTick();
     void newWake(bool hooks, int64_t asleepNs);
-    IOService *usbCtl[2] = {nullptr, nullptr};  /* XHC0, XHC1 */
+    void wakeFetch(WakeRec &w, bool again);
+    void wakeDecide(WakeRec &w, uint32_t ms);
+    void nameWake(WakeRec &w);
+    bool tickleDisplay();
+    void findUsb();
     int32_t usbWakeState(int i);
+    void watchUsb();
+    static bool usbAddedHandler(void *target, void *ref, IOService *svc, IONotifier *n);
+    static bool usbGoneHandler(void *target, void *ref, IOService *svc, IONotifier *n);
     void publishWakes();
     OSDictionary *entryDict(const EcEntry &e);
 
@@ -1165,8 +1195,8 @@ void HuaweiSMCWMI::sharedTick()
     if (diagnostics && (tickCount % 50) == 1)
         publishDiagnostics();
 
+    ecLogTick();                    /* first: an EC entry it finishes counts on this tick */
     wakeTick();
-    ecLogTick();
 
     /* 0.3: SMC sensors. Every 2 s while an app read a key in the last 10 s,
      * otherwise every 30 s (so a fresh value is ready when an app opens). */
@@ -1236,11 +1266,15 @@ bool HuaweiSMCWMI::ecTime(uint8_t reg, uint32_t *v)
 }
 
 /* The EC's clock counts seconds like Unix time but isn't on UTC (about 8
- * hours behind): the difference turns its timestamps into real ones. */
-void HuaweiSMCWMI::readEcClock()
+ * hours behind): the difference turns its timestamps into real ones. It also
+ * runs slow (about 3/4 speed awake, 5/6 asleep, going by 0.6.0's records) and
+ * is only right after a startup, so old entries can be far off. Each one's
+ * time is worked out once, when it is read. */
+bool HuaweiSMCWMI::readEcClock(uint32_t *now)
 {
     uint32_t t = 0;
-    if (!ecTime(EC_TESP, &t) || t < 1500000000u) { ecClockOk = false; return; }
+    if (!ecTime(EC_TESP, &t) || t < 1500000000u) { ecClockOk = false; return false; }
+    if (now) *now = t;
     ecBehindS = (int64_t)unixNow() - (int64_t)t;
     ecClockOk = true;
     char buf[64];
@@ -1248,6 +1282,7 @@ void HuaweiSMCWMI::readEcClock()
     snprintf(buf, sizeof(buf), "%lld h %lld min %lld s %s UTC", a / 3600, a / 60 % 60, a % 60,
              ecBehindS < 0 ? "ahead of" : "behind");
     setProperty("ec-clock", buf);
+    return true;
 }
 
 OSDictionary *HuaweiSMCWMI::entryDict(const EcEntry &e)
@@ -1263,9 +1298,9 @@ OSDictionary *HuaweiSMCWMI::entryDict(const EcEntry &e)
     dictSetStr(d, "extra", buf);
     snprintf(buf, sizeof(buf), "0x%08X", e.ts);
     dictSetStr(d, "raw-time", buf);
-    if (ecClockOk && e.ts) {
-        dictSetNum(d, "time", (int64_t)e.ts + ecBehindS);
-        utcText((int64_t)e.ts + ecBehindS, buf, sizeof(buf));
+    if (e.when) {
+        dictSetNum(d, "time", e.when);
+        utcText(e.when, buf, sizeof(buf));
         dictSetStr(d, "time-text", buf);
     }
     return d;
@@ -1331,9 +1366,14 @@ void HuaweiSMCWMI::publishBootCodes()
 void HuaweiSMCWMI::ecLogTick()
 {
     typedef EcLogReader<HuaweiSMCWMI> R;
+    if (gWakeRecordOn && (tickCount == 100 || tickCount == 300)) findUsb();
     if (!ecLogOn || !ec) return;
     if (ecLog.busy()) {
         if (!ecLog.step(*this)) return;
+        for (uint8_t i = 0; i < ecLog.nLog; i++) {
+            EcEntry &e = ecLog.log[i];
+            if (!e.when && e.ok && e.ts && ecClockOk) e.when = (int64_t)e.ts + ecBehindS;
+        }
         publishEcLog();
         IOLog("HuaweiSMC: EC log read, %u entries, status %u\n", ecLog.nLog, (unsigned)ecLog.status);
     } else if (ecLog.status == R::NotRead && tickCount >= 100 && (tickCount % 10) == 0 && tickCount < 1200) {
@@ -1342,35 +1382,128 @@ void HuaweiSMCWMI::ecLogTick()
     }
 }
 
-/* The PCI power status a USB controller had when it was powered on again after
- * the wake, as IOPCIFamily keeps it in the registry; bit 15 set: it raised a
- * wake signal. The controller is looked up once. */
+/* ---------------- 0.7.0: what woke the laptop ---------------- */
+
+/* Looked up once each. Not with nameMatching: a PCI device is matched on its
+ * "name" property (pci1022,...), not on the name it has in the registry. */
+void HuaweiSMCWMI::findUsb()
+{
+    if (gUsbCtl[0] && gUsbCtl[1]) return;
+    OSDictionary *m = IOService::serviceMatching("IOPCIDevice");
+    OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+    if (m) m->release();
+    if (!it) return;
+    while (OSObject *o = it->getNextObject()) {
+        IOService *s = OSDynamicCast(IOService, o);
+        const char *nm = s ? s->getName(gIOServicePlane) : nullptr;
+        if (!nm) continue;
+        for (int i = 0; i < 2; i++)
+            if (!gUsbCtl[i] && !strcmp(nm, i ? "XHC1" : "XHC0")) { s->retain(); gUsbCtl[i] = s; }
+    }
+    it->release();
+}
+
+/* The PCI power status the controller had when it was powered on again after
+ * this wake (bit 15: it raised a wake signal), -1 while macOS hasn't written
+ * it yet: the object from before the sleep is still there. */
 int32_t HuaweiSMCWMI::usbWakeState(int i)
 {
-    if (!usbCtl[i]) {
-        /* Not nameMatching: a PCI device is matched on its "name" property
-         * (pci1022,...), not on the name it has in the registry. */
-        const char *want = i ? "XHC1" : "XHC0";
-        OSDictionary *m = IOService::serviceMatching("IOPCIDevice");
-        OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
-        if (m) m->release();
-        if (!it) return -1;
-        while (OSObject *o = it->getNextObject()) {
-            IOService *s = OSDynamicCast(IOService, o);
-            const char *nm = s ? s->getName(gIOServicePlane) : nullptr;
-            if (!nm || strcmp(nm, want)) continue;
-            s->retain();
-            usbCtl[i] = s;
-            break;
-        }
-        it->release();
-        if (!usbCtl[i]) return -1;
-    }
-    OSObject *o = usbCtl[i]->copyProperty("IOPCIPMCSState");
+    IOService *c = gUsbCtl[i];
+    OSObject *o = c ? c->copyProperty(kUsbStateKey) : nullptr;
     OSNumber *n = OSDynamicCast(OSNumber, o);
-    int32_t v = n ? (int32_t)n->unsigned16BitValue() : -1;
+    int32_t v = n && o != gUsbOld[i] ? (int32_t)n->unsigned16BitValue() : -1;
     if (o) o->release();
     return v;
+}
+
+/* macOS calls these when a USB device appears or goes: nothing is polled. */
+bool HuaweiSMCWMI::usbAddedHandler(void *, void *, IOService *svc, IONotifier *)
+{
+    if (!svc || !gUsbLock) return true;
+    bool here = false;
+    IOService *p = svc->getProvider();
+    for (int k = 0; p && k < 24 && !here; k++, p = p->getProvider()) {
+        const char *nm = p->getName(gIOServicePlane);
+        here = nm && !strcmp(nm, "XHC1");
+    }
+    if (!here) return true;
+    uint32_t id[2] = {0, 0};
+    for (int k = 0; k < 2; k++) {
+        OSObject *o = svc->copyProperty(k ? "idProduct" : "idVendor");
+        OSNumber *n = OSDynamicCast(OSNumber, o);
+        if (n) id[k] = n->unsigned32BitValue();
+        if (o) o->release();
+    }
+    bool reader = id[0] == 0x27C6 && id[1] == 0x5125;       /* Goodix */
+    IOLockLock(gUsbLock);
+    int slot = -1;
+    for (int k = USB_TRACK - 1; k >= 0; k--) {
+        if (gXhc1Dev[k].svc == svc) { slot = -2; break; }
+        if (!gXhc1Dev[k].svc) slot = k;
+    }
+    if (slot != -2) {
+        /* no room: it stays counted, so the reader is never taken for certain */
+        if (slot >= 0) { gXhc1Dev[slot].svc = svc; gXhc1Dev[slot].reader = reader; }
+        atomic_fetch_add_explicit(slot >= 0 && reader ? &gXhc1Readers : &gXhc1Others, 1, memory_order_relaxed);
+    }
+    IOLockUnlock(gUsbLock);
+    return true;
+}
+
+bool HuaweiSMCWMI::usbGoneHandler(void *, void *, IOService *svc, IONotifier *)
+{
+    if (!svc || !gUsbLock) return true;
+    IOLockLock(gUsbLock);
+    for (auto &d : gXhc1Dev)
+        if (d.svc == svc) {
+            d.svc = nullptr;
+            atomic_fetch_sub_explicit(d.reader ? &gXhc1Readers : &gXhc1Others, 1, memory_order_relaxed);
+        }
+    IOLockUnlock(gUsbLock);
+    return true;
+}
+
+void HuaweiSMCWMI::watchUsb()
+{
+    if (!gUsbLock) gUsbLock = IOLockAlloc();
+    OSDictionary *m = gUsbLock ? IOService::serviceMatching("IOUSBHostDevice") : nullptr;
+    if (!m) return;
+    /* "gone" first, so that no device can slip through in between */
+    usbGone  = IOService::addMatchingNotification(gIOTerminatedNotification, m, &HuaweiSMCWMI::usbGoneHandler, this);
+    usbAdded = IOService::addMatchingNotification(gIOFirstPublishNotification, m, &HuaweiSMCWMI::usbAddedHandler, this);
+    m->release();
+}
+
+/* What a key press or mouse click does too: during a dark wake, macOS then
+ * goes on to a full wake and lights the display. */
+bool HuaweiSMCWMI::tickleDisplay()
+{
+    if (!wrangler) {
+        OSDictionary *m = IOService::serviceMatching("IODisplayWrangler");
+        OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+        if (m) m->release();
+        IOService *s = it ? OSDynamicCast(IOService, it->getNextObject()) : nullptr;
+        if (s) { s->retain(); wrangler = s; }
+        if (it) it->release();
+    }
+    if (!wrangler) return false;
+    wrangler->activityTickle(0, 0);             /* the call macOS's root domain makes itself */
+    return true;
+}
+
+static bool blankText(const char *t) { return !strcmp(t, "not set") || !strcmp(t, "empty"); }
+
+/* Only fills in an empty reason; one that macOS already has stays. */
+void HuaweiSMCWMI::nameWake(WakeRec &w)
+{
+    const char *name = wakeName(w.cause);
+    IOPMrootDomain *rd = IOService::getPMRootDomain();
+    char now[64];
+    if (!name || !rd) return;
+    rootDomainText("Wake Reason", now, sizeof(now));
+    if (!blankText(now)) return;
+    rd->setProperty("Wake Reason", name);
+    w.named = true;
 }
 
 /* Notices every wake, dark ones too: macOS's continuous clock runs on during
@@ -1387,51 +1520,50 @@ void HuaweiSMCWMI::wakeTick()
     bool slept = gap - lastGapNs > 500000000LL;
     if (hooks || slept) {
         /* both normally show at once; allow 2 s for the other one */
-        if ((hooks && slept) || ++wakeWait >= 20) {
-            newWake(hooks, gap - lastGapNs);
-            lastGapNs = gap;
-            seenSeq = seq;
-            wakeWait = 0;
-        }
-        return;
+        if (!(hooks && slept) && ++wakeWait < 20) return;
+        newWake(hooks, gap - lastGapNs);
+        seenSeq = seq;
+        wakeWait = 0;
     }
     lastGapNs = gap;
     if (!wakeOpen) return;
 
-    /* 5 s later: what macOS says now, and the EC's side */
     WakeRec &w = wakes[0];
-    wakeAge++;
-    if (wakeAge == 50) {
-        rootDomainText("Wake Type", w.typeLater, sizeof(w.typeLater));
-        rootDomainText("Wake Reason", w.reasonLater, sizeof(w.reasonLater));
-        w.usb[0] = usbWakeState(0);
-        w.usb[1] = usbWakeState(1);
-        uint8_t b;
-        if (w.lidOpen < 0 && ecRead(EC_STATUS, &b)) w.lidOpen = (b >> 2) & 1;
-        readEcClock();
-        if (ecRead(EC_LASTCODE, &w.code[0]) && ecRead(EC_LASTCODE + 1, &w.code[1]) &&
-            ecTime(EC_LASTCODE + 2, &w.codeTs)) w.codeOk = true;
-        publishWakes();
+    uint32_t ms = (uint32_t)((nowNs() - wakeNs) / 1000000ULL);
+    wakeFetch(w, false);
+    if (w.cause == WakePending) wakeDecide(w, ms);
+
+    /* The display call can come too early to be taken: once more after 1 s if
+     * macOS still sees no reason for this wake. */
+    if (w.lit && !w.litTwice && ms >= w.decidedMs + 1000) {
+        char t[24];
+        w.litTwice = true;
+        rootDomainText("Wake Type", t, sizeof(t));
+        if (blankText(t)) tickleDisplay();
     }
-    if (wakeAge < 50) return;
-    if (wakeFetching) {
-        if (ecLog.busy()) return;
-        w.nEc = ecLog.nFresh;
-        for (uint8_t i = 0; i < w.nEc; i++) w.ec[i] = ecLog.fresh[i];
-        w.ecDone = ecLog.usable();
-    } else if (ecLogOn && ec && wakeAge < 150 && !(ecLog.usable() && !ecLog.busy())) {
-        return;                                  /* the boot read may still be running */
-    } else if (ecLogOn && ec && ecLog.startWake(*this)) {
-        wakeFetching = true;                     /* done on the next tick if nothing is new */
-        return;
+    if (ms < 5000) return;
+
+    /* 5 s after the wake: complete the record */
+    if (wakeFetching && ms < 15000) return;
+    if (!wakeLast) {
+        wakeLast = true;                        /* one last look for entries logged late */
+        wakeFetch(w, true);
+        if (wakeFetching) return;
     }
+    rootDomainText("Wake Type", w.typeLater, sizeof(w.typeLater));
+    rootDomainText("Wake Reason", w.reasonLater, sizeof(w.reasonLater));
+    uint8_t b;
+    if (w.lidOpen < 0 && ecRead(EC_STATUS, &b)) w.lidOpen = (b >> 2) & 1;
+    if (ecRead(EC_LASTCODE, &w.code[0]) && ecRead(EC_LASTCODE + 1, &w.code[1]) &&
+        ecTime(EC_LASTCODE + 2, &w.codeTs)) w.codeOk = true;
+    w.ecDone = ecLogOn && ec && ecLog.usable();
     wakeOpen = false;
-    wakeFetching = false;
     publishWakes();
 }
 
 void HuaweiSMCWMI::newWake(bool hooks, int64_t asleepNs)
 {
+    if (nWakes && wakes[0].cause == WakePending) wakes[0].cause = WakeUnclear;     /* asleep again too soon */
     for (uint32_t i = WR_KEEP - 1; i > 0; i--) wakes[i] = wakes[i - 1];
     if (nWakes < WR_KEEP) nWakes++;
     WakeRec &w = wakes[0];
@@ -1440,120 +1572,130 @@ void HuaweiSMCWMI::newWake(bool hooks, int64_t asleepNs)
     w.when = unixNow();
     w.asleepS = asleepNs > 0 ? asleepNs / 1000000000LL : 0;
     w.hooks = hooks;
-    if (hooks) {
-        memcpy(&w.snap, &gSnap, sizeof(w.snap));
-    } else {
-        readHwState(&w.snap.after);
-        rootDomainText("Wake Type", w.snap.type, sizeof(w.snap.type));
-        rootDomainText("Wake Reason", w.snap.reason, sizeof(w.snap.reason));
-    }
+    if (hooks) memcpy(&w.snap, &gSnap, sizeof(w.snap));
     uint8_t b;
     if (ecRead(EC_STATUS, &b)) w.lidOpen = (b >> 2) & 1;
-    ecLog.slept();
+    ecLog.dropWake();
     wakeOpen = true;
-    wakeFetching = false;
-    wakeAge = 0;
-    publishWakes();
+    wakeFetching = wakeLast = false;
+    wakeNs = nowNs();
 }
 
-/* "0x00051B00, wake flag new" */
-static void pinText(const HwState &b, const HwState &a, uint32_t pin, uint32_t rb, uint32_t ra, char *out, size_t len)
+/* Collects this wake's EC entries. The EC normally has the entry before macOS
+ * is back; if not, one register (the number of entries) is looked at per tick
+ * until it does or the time is up. */
+void HuaweiSMCWMI::wakeFetch(WakeRec &w, bool again)
 {
-    const char *wk = !mapHas(a.wakeMap, pin) ? "" : (b.valid && mapHas(b.wakeMap, pin)) ? ", wake flag (old)" : ", wake flag NEW";
-    const char *in = !mapHas(a.intMap, pin) ? "" : (b.valid && mapHas(b.intMap, pin)) ? ", interrupt flag (old)" : ", interrupt flag NEW";
-    if (b.valid) snprintf(out, len, "0x%08X -> 0x%08X%s%s", rb, ra, wk, in);
-    else         snprintf(out, len, "0x%08X%s%s", ra, wk, in);
-}
-
-static size_t addText(char *out, size_t len, size_t at, const char *t)
-{
-    if (at && at + 2 < len) { strlcpy(out + at, ", ", len - at); at += 2; }
-    if (at < len) strlcpy(out + at, t, len - at);
-    return at + strlen(out + at);
-}
-
-/* ACPI's status bits that weren't already set at sleep, by name if known */
-static void acpiText(const HwState &b, const HwState &a, char *out, size_t len)
-{
-    static const struct { uint8_t bit; const char *name; } pm[] = {
-        { 8, "power button" }, { 9, "sleep button" }, { 10, "RTC" }, { 14, "PCIe wake" }, { 15, "wake" } };
-    static const struct { uint8_t bit; const char *name; } ge[] = {
-        { 0x03, "EC" }, { 0x08, "PCIe group" }, { 0x0D, "GPP2" }, { 0x0E, "GPP4" }, { 0x0F, "GPP3" }, { 0x19, "USB" } };
-    size_t at = 0;
-    char t[40];
-    out[0] = 0;
-    for (auto &p : pm)
-        if ((a.pm1 >> p.bit) & 1) {
-            snprintf(t, sizeof(t), "%s%s", p.name, b.valid && ((b.pm1 >> p.bit) & 1) ? " (old)" : "");
-            at = addText(out, len, at, t);
-        }
-    for (uint32_t i = 0; i < 32; i++) {
-        if (!((a.gpe >> i) & 1)) continue;
-        const char *n = "";
-        for (auto &g : ge) if (g.bit == i) n = g.name;
-        snprintf(t, sizeof(t), "GPE 0x%02X%s%s%s", i, *n ? " " : "", n, b.valid && ((b.gpe >> i) & 1) ? " (old)" : "");
-        at = addText(out, len, at, t);
+    if (!ecLogOn || !ec) return;
+    if (wakeFetching) {
+        if (ecLog.busy()) return;
+        wakeFetching = false;
+        uint8_t n = ecLog.nFresh, keep = w.nEc;
+        if (keep + n > EC_LOG_WAKE) keep = (uint8_t)(EC_LOG_WAKE - n);
+        for (int i = keep - 1; i >= 0; i--) w.ec[i + n] = w.ec[i];
+        for (uint8_t i = 0; i < n; i++) w.ec[i] = ecLog.fresh[i];
+        w.nEc = (uint8_t)(keep + n);
+        for (uint8_t i = 0; i < n; i++)
+            if (w.ec[i].ok && w.ec[i].ts && ecClockOk) w.ec[i].when = (int64_t)w.ec[i].ts + ecBehindS;
+        return;
     }
-    if (!at) strlcpy(out, "none", len);
+    if (!again && w.cause != WakePending) return;
+    if (ecLog.busy() || !ecLog.usable()) return;     /* the boot read may still be running */
+    if (ecLog.startWake(*this) && ecLog.busy()) {
+        wakeFetching = true;
+        ecLog.step(*this);                           /* ask now, read on the next tick */
+    }
+}
+
+void HuaweiSMCWMI::wakeDecide(WakeRec &w, uint32_t ms)
+{
+    /* 1. the EC's code: the newest entry, and only if it is a wake from now */
+    if (!w.ecCode) {
+        const EcEntry *e = wakeFetching ? (ecLog.nFresh ? &ecLog.fresh[0] : nullptr) : (w.nEc ? &w.ec[0] : nullptr);
+        uint32_t now;
+        if (e && e->ok && e->wake && !e->shut && !(w.ecOld && e->no == w.ecOldNo) && readEcClock(&now)) {
+            w.ecOld = !entryIsNow(e->ts, now);
+            w.ecOldNo = e->no;
+            if (!w.ecOld) w.ecCode = e->wake;
+        }
+    }
+    /* 2. the USB controllers: the first value macOS writes after the wake */
+    for (int i = 0; i < 2; i++)
+        if (w.usb[i] < 0) w.usb[i] = usbWakeState(i);
+
+    WakeEvidence v;
+    bool pins = w.hooks && w.snap.beforeOk && w.snap.afterOk;
+    v.code = w.ecCode;
+    v.xhc0 = (pins && pinRaised(w.snap.pinBefore[0], w.snap.pinAfter[0])) || (w.usb[0] >= 0 && (w.usb[0] & 0x8000));
+    v.xhc1 = (pins && pinRaised(w.snap.pinBefore[1], w.snap.pinAfter[1])) || (w.usb[1] >= 0 && (w.usb[1] & 0x8000));
+    v.usbKnown = w.usb[0] >= 0 && w.usb[1] >= 0;
+    v.readerOnly = w.hooks && w.snap.readers == 1 && w.snap.others == 0 &&
+                   atomic_load_explicit(&gXhc1Others, memory_order_relaxed) == 0;
+    v.last = ms >= 3000;
+    w.cause = wakeCause(v);
+    if (w.cause == WakePending) return;
+
+    w.decidedMs = ms;
+    nameWake(w);
+    if (wakeScreen && wakeLightsScreen(w.cause)) {
+        w.lit = tickleDisplay();
+        w.noDisplay = !w.lit;
+    }
+    publishWakes();
+    IOLog("HuaweiSMC: woken by: %s (EC code 0x%02X)%s\n", wakeText(w.cause), w.ecCode, w.lit ? ", screen on" : "");
+}
+
+static void usbText(const WakeRec &w, int i, char *out, size_t len)
+{
+    const uint32_t b = w.snap.pinBefore[i], a = w.snap.pinAfter[i];
+    char st[16] = "no value";
+    if (w.usb[i] >= 0) snprintf(st, sizeof(st), "0x%04X", (unsigned)w.usb[i]);
+    bool pins = w.hooks && w.snap.beforeOk && w.snap.afterOk;
+    bool sig = (w.usb[i] >= 0 && (w.usb[i] & 0x8000)) || (pins && pinRaised(b, a));
+    if (pins) snprintf(out, len, "%s (status %s, pin 0x%08X -> 0x%08X)", sig ? "yes" : "no", st, b, a);
+    else      snprintf(out, len, "%s (status %s, pin not read)", sig ? "yes" : "no", st);
 }
 
 void HuaweiSMCWMI::publishWakes()
 {
     OSArray *a = OSArray::withCapacity(WR_KEEP);
     if (!a) return;
-    char buf[256];
+    char buf[160];
     for (uint32_t i = 0; i < nWakes; i++) {
         const WakeRec &w = wakes[i];
         OSDictionary *d = OSDictionary::withCapacity(18);
         if (!d) break;
-        const HwState &b = w.snap.before, &h = w.snap.after;
         dictSetNum(d, "number", w.number);
         dictSetNum(d, "time", (int64_t)w.when);
         utcText((int64_t)w.when, buf, sizeof(buf));
         dictSetStr(d, "time-text", buf);
         dictSetNum(d, "asleep-s", w.asleepS);
-        dictSetStr(d, "taken", w.hooks ? "at the first moment of the wake" : "late: the wake hook didn't run");
-        if (h.valid) {
-            pinText(b, h, 0x00, b.button, h.button, buf, sizeof(buf));
-            dictSetStr(d, "pin-power-button", buf);
-            pinText(b, h, 0x3A, b.xhc0, h.xhc0, buf, sizeof(buf));
-            dictSetStr(d, "pin-xhc0", buf);
-            pinText(b, h, 0x3B, b.xhc1, h.xhc1, buf, sizeof(buf));
-            dictSetStr(d, "pin-xhc1", buf);
-            size_t at = 0;
-            buf[0] = 0;
-            for (uint32_t p = 1; p < WR_PINS; p++) {
-                bool wk = mapHas(h.wakeMap, p) && !(b.valid && mapHas(b.wakeMap, p));
-                bool in = mapHas(h.intMap, p) && !(b.valid && mapHas(b.intMap, p));
-                if (p == 0x3A || p == 0x3B || (!wk && !in)) continue;
-                char t[48];
-                const char *n = pinName(p);
-                snprintf(t, sizeof(t), "0x%02X%s%s %s", p, n ? " " : "", n ? n : "", wk ? "wake" : "interrupt");
-                at = addText(buf, sizeof(buf), at, t);
-            }
-            dictSetStr(d, "pins-other-new", at ? buf : "none");
-            acpiText(b, h, buf, sizeof(buf));
-            dictSetStr(d, "acpi-flags", buf);
-            snprintf(buf, sizeof(buf), "PM1 0x%04X -> 0x%04X, GPE 0x%08X -> 0x%08X", b.pm1, h.pm1, b.gpe, h.gpe);
-            dictSetStr(d, "acpi-raw", buf);
-        }
-        dictSetStr(d, "macos-type-first", w.snap.type);
-        dictSetStr(d, "macos-reason-first", w.snap.reason);
+        dictSetStr(d, "cause", wakeText(w.cause));
+        if (w.cause != WakePending) dictSetNum(d, "decided-ms", w.decidedMs);
+        const char *nm = wakeName(w.cause);
+        dictSetStr(d, "name", !nm ? "left blank" : w.named ? nm : "macOS already had one");
+        dictSetStr(d, "screen", w.lit ? "turned on" : w.noDisplay ? "couldn't be turned on: no display service" :
+                   !wakeScreen && wakeLightsScreen(w.cause) ? "left to macOS (WakeScreen is off)" : "left to macOS");
+        if (w.ecCode) { snprintf(buf, sizeof(buf), "0x%02X", w.ecCode); dictSetStr(d, "ec-code", buf); }
+        else if (w.ecOld) dictSetStr(d, "ec-code", "none: the newest entry is from another time");
+        else dictSetStr(d, "ec-code", "none");
+        usbText(w, 0, buf, sizeof(buf));
+        dictSetStr(d, "usb-xhc0", buf);
+        usbText(w, 1, buf, sizeof(buf));
+        dictSetStr(d, "usb-xhc1", buf);
+        if (!w.hooks) strlcpy(buf, "not known", sizeof(buf));
+        else if (w.snap.others) snprintf(buf, sizeof(buf), "%u other USB device%s%s", w.snap.others, w.snap.others == 1 ? "" : "s",
+                                         w.snap.readers ? " and the fingerprint reader" : "");
+        else strlcpy(buf, w.snap.readers ? "only the fingerprint reader" : "nothing", sizeof(buf));
+        dictSetStr(d, "xhc1-devices", buf);
         if (w.typeLater[0]) {
-            for (int k = 0; k < 2; k++) {
-                if (w.usb[k] < 0) strlcpy(buf, "not reported", sizeof(buf));
-                else snprintf(buf, sizeof(buf), "0x%04X, %s", (unsigned)w.usb[k],
-                              (w.usb[k] & 0x8000) ? "raised a wake signal" : "no wake signal");
-                dictSetStr(d, k ? "usb-xhc1" : "usb-xhc0", buf);
-            }
             dictSetStr(d, "macos-type-later", w.typeLater);
             dictSetStr(d, "macos-reason-later", w.reasonLater);
         }
         dictSetStr(d, "lid", w.lidOpen < 0 ? "unknown" : w.lidOpen ? "open" : "closed");
         if (w.codeOk) {
-            snprintf(buf, sizeof(buf), "%02X%02X, raw time 0x%08X", w.code[1], w.code[0], w.codeTs);
+            snprintf(buf, sizeof(buf), "%02X%02X", w.code[1], w.code[0]);
             dictSetStr(d, "boot-code", buf);
-            if (ecClockOk && w.codeTs) dictSetNum(d, "boot-code-time", (int64_t)w.codeTs + ecBehindS);
         }
         if (w.ecDone) {
             OSArray *e = OSArray::withCapacity(EC_LOG_WAKE);
@@ -2108,6 +2250,7 @@ bool HuaweiSMCWMI::start(IOService *provider)
     events      = boolProp("Events", true);
     smcEnabled  = boolProp("SMCKeys", true);
     ecLogOn     = boolProp("ECLog", true);
+    wakeScreen  = boolProp("WakeScreen", true);
     setProperty("ec-log-status", ecLogOn ? "not read yet" : "off (ECLog in Info.plist)");
     /* FanMaxRPMLeft / FanMaxRPMRight, or FanMaxRPM for both */
     static const char *fanKeys[2] = { "FanMaxRPMLeft", "FanMaxRPMRight" };
@@ -2143,6 +2286,7 @@ bool HuaweiSMCWMI::start(IOService *provider)
     }
     pmNotifier = registerPrioritySleepWakeInterest(&HuaweiSMCWMI::pmHandler, this, nullptr);
     setProperty("wake-notifier", pmNotifier != nullptr);
+    watchUsb();
     ready = true;
     gWMI = this;
     IOLog("HuaweiSMC %s: WMI service started (globe=%d)\n", HWSMC_VERSION, mode);
@@ -2155,6 +2299,8 @@ void HuaweiSMCWMI::stop(IOService *provider)
     if (gWMI == this) gWMI = nullptr;
     if (pmNotifier) { pmNotifier->remove(); pmNotifier = nullptr; }
     if (vsmcNotifier) { vsmcNotifier->remove(); vsmcNotifier = nullptr; }
+    if (usbAdded) { usbAdded->remove(); usbAdded = nullptr; }
+    if (usbGone) { usbGone->remove(); usbGone = nullptr; }
     super::stop(provider);
     /* statLock is freed in free(): a tick may still be finishing */
 }
@@ -2162,7 +2308,7 @@ void HuaweiSMCWMI::stop(IOService *provider)
 void HuaweiSMCWMI::free()
 {
     if (batteryManager) { batteryManager->release(); batteryManager = nullptr; }
-    for (auto &u : usbCtl) if (u) { u->release(); u = nullptr; }
+    if (wrangler) { wrangler->release(); wrangler = nullptr; }
     if (ec) { ec->release(); ec = nullptr; }
     if (statLock) { IOLockFree(statLock); statLock = nullptr; }
     if (cpuQueue) { cpuQueue->release(); cpuQueue = nullptr; }
@@ -2187,7 +2333,7 @@ class HuaweiSMCPowerButton : public IOHIDEventService {
     uint64_t pressNs = 0;
     uint32_t presses = 0, releases = 0, lastHoldMs = 0;
     bool wakeRecord = false;                    /* 0.6.0 */
-    const OSSymbol *symSleep = nullptr, *symActive = nullptr, *symWake = nullptr;
+    const OSSymbol *symSleep = nullptr, *symActive = nullptr;
     void installWakeHooks();
 
     static void tick(OSObject *owner, IOTimerEventSource *sender);
@@ -2300,35 +2446,22 @@ void HuaweiSMCPowerButton::installWakeHooks()
     if ((b && !b->isTrue()) || !regs) return;
     symSleep  = OSSymbol::withCString("IOPlatformSleepAction");
     symActive = OSSymbol::withCString("IOPlatformActiveAction");
-    symWake   = OSSymbol::withCString("IOPlatformWakeAction");
-    if (!symSleep || !symActive || !symWake) return;
+    if (!symSleep || !symActive) return;
     gPins = regs;
     gWakeRecordOn = wakeRecord = true;
     setProperty(symSleep->getCStringNoCopy(), 1000ULL, 32);
     setProperty(symActive->getCStringNoCopy(), 1000ULL, 32);
-    setProperty(symWake->getCStringNoCopy(), 1000ULL, 32);
 }
 
-/* The active hook runs with interrupts off, before other drivers are back:
- * register reads into static memory and nothing else. The wake hook runs as
- * a normal thread, just before macOS reads the wake type and reason. */
 IOReturn HuaweiSMCPowerButton::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
                                                     void *param1, void *param2, void *param3, void *param4)
 {
     if (functionName && functionName == symActive) {
-        if (wakeRecord) readHwState(&gSnap.after);
+        if (wakeRecord) snapAtWake();
         return kIOReturnSuccess;
     }
     if (functionName && functionName == symSleep) {
-        if (wakeRecord) { gSnap.after.valid = false; readHwState(&gSnap.before); }
-        return kIOReturnSuccess;
-    }
-    if (functionName && functionName == symWake) {
-        if (wakeRecord) {
-            rootDomainText("Wake Type", gSnap.type, sizeof(gSnap.type));
-            rootDomainText("Wake Reason", gSnap.reason, sizeof(gSnap.reason));
-            atomic_fetch_add_explicit(&gSnapSeq, 1, memory_order_release);
-        }
+        if (wakeRecord) snapAtSleep();
         return kIOReturnSuccess;
     }
     return super::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
@@ -2338,7 +2471,6 @@ void HuaweiSMCPowerButton::free()
 {
     if (symSleep)  { symSleep->release();  symSleep = nullptr; }
     if (symActive) { symActive->release(); symActive = nullptr; }
-    if (symWake)   { symWake->release();   symWake = nullptr; }
     super::free();
 }
 

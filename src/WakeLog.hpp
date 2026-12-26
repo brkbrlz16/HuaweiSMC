@@ -1,5 +1,5 @@
 /*
- * HuaweiSMC - EC shutdown/wake log reader and wake record (0.6.0)
+ * HuaweiSMC - EC shutdown/wake log reader and wake causes (0.6.0, 0.7.0)
  * Copyright (c) 2026 brkbrlz16. BSD 3-Clause License, see LICENSE.
  *
  * Nothing in this file touches the hardware or IOKit by itself, so it can be
@@ -23,6 +23,7 @@ struct EcEntry {
     uint8_t  no = 0, wake = 0, shut = 0, extra = 0;
     uint32_t ts = 0;        /* the EC's own time, seconds since 1970, see behindS */
     bool     ok = false;    /* false: the EC didn't answer for this one */
+    int64_t  when = 0;      /* macOS's time, worked out once when it was read */
     bool same(const EcEntry &o) const {
         return no == o.no && wake == o.wake && shut == o.shut && extra == o.extra && ts == o.ts && ok == o.ok;
     }
@@ -68,6 +69,7 @@ struct EcLogReader {
         uint8_t n = c > count ? (uint8_t)(c - count) : 1;   /* a smaller number: it started over */
         if (n > EC_LOG_WAKE) n = EC_LOG_WAKE;
         if (n > c) n = c;
+        before = count;
         count = c;
         if (n == 0) return true;
         begin(Wake, c, n);
@@ -76,6 +78,16 @@ struct EcLogReader {
 
     /* The laptop slept in the middle of a fetch: ask for the same one again. */
     void slept() { asked = false; tries = 0; }
+
+    /* The laptop slept while an earlier wake's entries were being fetched:
+     * forget them, so that the next startWake finds them again together with
+     * the newer ones. An old entry can't be taken for the new wake's then. */
+    void dropWake() {
+        if (purpose != Wake) { slept(); return; }
+        purpose = None;
+        nFresh = 0;
+        count = before;
+    }
 
     /* One step. True when a fetch has just finished. */
     bool step(IO &io) {
@@ -108,7 +120,7 @@ struct EcLogReader {
 
 private:
     Purpose purpose = None;
-    uint8_t no = 0, left = 0, tries = 0, recount = 0;
+    uint8_t no = 0, left = 0, tries = 0, recount = 0, before = 0;
     bool    asked = false;
     EcEntry first;
 
@@ -179,45 +191,94 @@ static inline void civilDate(int64_t days, int32_t *y, uint32_t *m, uint32_t *d)
     *y = (int32_t)((int64_t)yoe + era * 400) + (*m <= 2 ? 1 : 0);
 }
 
-/* ---------------- wake record ---------------- */
+/* ---------------- 0.7.0: what woke the laptop ---------------- */
 
-#define WR_KEEP     8       /* wakes kept */
-#define WR_PINS     184     /* GPIO pins of this FCH (63 is the master register) */
-
+#define WR_KEEP      8          /* wakes kept */
+#define PIN_XHC0     0x3A       /* the USB controllers' wake pins (DSDT GPIO events) */
+#define PIN_XHC1     0x3B
 /* Bits of a GPIO pin register, as in Linux's pinctrl-amd.h */
-#define PIN_LEVEL   (1u << 16)
-#define PIN_INT_STS (1u << 28)
+#define PIN_INT_STS  (1u << 28)
 #define PIN_WAKE_STS (1u << 29)
 
-/* What the hardware said. The hooks fill this in: they must not allocate,
- * lock or call out, so it is plain memory. */
-struct HwState {
-    uint32_t button = 0, xhc0 = 0, xhc1 = 0;    /* pin registers 0, 0x3A, 0x3B */
-    uint32_t wakeMap[6] = {0, 0, 0, 0, 0, 0};   /* pins with the wake flag */
-    uint32_t intMap[6] = {0, 0, 0, 0, 0, 0};    /* pins with the interrupt flag */
-    uint16_t pm1 = 0;                           /* ACPI PM1 status */
-    uint32_t gpe = 0;                           /* ACPI GPE0 status */
-    bool     valid = false;
+/* The EC's wake codes, from 0.6.0's records on the MateBook 16 */
+#define EC_WAKE_BUTTON 0x03
+#define EC_WAKE_USB    0x04
+#define EC_WAKE_LID    0x20
+
+enum WakeCause : uint8_t {
+    WakePending,        /* still looking */
+    WakeUnclear,
+    WakeButton,
+    WakeLid,
+    WakeReader,         /* fingerprint reader: XHC1, and nothing else was on it */
+    WakeXhc0,           /* Bluetooth or a device in a top port */
+    WakeXhc1            /* a device in a bottom port, or the reader next to one */
 };
 
-static inline bool mapHas(const uint32_t *map, uint32_t pin) { return (map[pin >> 5] >> (pin & 31)) & 1; }
-
-static inline const char *pinName(uint32_t pin)
+/* A pin raised its flag during this sleep: set now and not set before. */
+static inline bool pinRaised(uint32_t before, uint32_t after)
 {
-    switch (pin) {                              /* from the DSDT's GPIO events */
-        case 0x00: return "power button";
-        case 0x02: return "GPP1";
-        case 0x09: return "touchpad";
-        case 0x11: return "GPP2";
-        case 0x12: return "GPP4";
-        case 0x18: return "GPP3";
-        case 0x36: return "sensor hub";
-        case 0x3A: return "XHC0";
-        case 0x3B: return "XHC1";
-        case 0x3D: return "AZAL";
-        case 0x3E: return "ACP";
-        case 0x44: return "GPP0";
-        default:   return nullptr;
+    if (after == 0xFFFFFFFFu || before == 0xFFFFFFFFu) return false;
+    return (after & ~before & (PIN_INT_STS | PIN_WAKE_STS)) != 0;
+}
+
+/* The entry has to belong to this wake. Both times are the EC's own, so it
+ * doesn't matter that its clock runs behind. */
+static inline bool entryIsNow(uint32_t entryTs, uint32_t ecNow)
+{
+    int64_t age = (int64_t)ecNow - (int64_t)entryTs;
+    return age >= -3 && age <= 15;
+}
+
+struct WakeEvidence {
+    uint8_t code = 0;                   /* the EC's code for this wake, 0 = none (yet) */
+    bool    xhc0 = false, xhc1 = false; /* the controller raised a wake signal */
+    bool    usbKnown = false;           /* macOS has reported both controllers */
+    bool    readerOnly = false;         /* at sleep: the reader and nothing else on XHC1 */
+    bool    last = false;               /* no more time to wait */
+};
+
+/* Only positive evidence counts; anything else is "unclear". */
+static inline WakeCause wakeCause(const WakeEvidence &e)
+{
+    switch (e.code) {
+        case 0:              return e.last ? WakeUnclear : WakePending;
+        case EC_WAKE_BUTTON: return WakeButton;
+        case EC_WAKE_LID:    return WakeLid;
+        case EC_WAKE_USB:
+            if (e.xhc1 && e.readerOnly) return WakeReader;
+            if (!e.usbKnown && !e.last) return WakePending;
+            if (e.xhc0 == e.xhc1) return WakeUnclear;       /* both or neither */
+            return e.xhc1 ? WakeXhc1 : WakeXhc0;
+        default:             return WakeUnclear;
+    }
+}
+
+static inline bool wakeLightsScreen(WakeCause c) { return c == WakeButton || c == WakeReader; }
+
+/* The name for macOS's log, nullptr = leave it blank */
+static inline const char *wakeName(WakeCause c)
+{
+    switch (c) {
+        case WakeButton: return "PWRB";
+        case WakeLid:    return "EC.LidOpen";
+        case WakeXhc0:   return "XHC0";
+        case WakeReader:
+        case WakeXhc1:   return "XHC1";
+        default:         return nullptr;
+    }
+}
+
+static inline const char *wakeText(WakeCause c)
+{
+    switch (c) {
+        case WakePending: return "not worked out yet";
+        case WakeButton:  return "power button";
+        case WakeLid:     return "lid opened";
+        case WakeReader:  return "fingerprint reader";
+        case WakeXhc0:    return "Bluetooth or a device in a top USB port";
+        case WakeXhc1:    return "a device in a bottom USB port, or the fingerprint reader";
+        default:          return "unclear";
     }
 }
 
