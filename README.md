@@ -39,9 +39,10 @@ project **[HuaweiSMCGUI](https://github.com/brkbrlz16/HuaweiSMCGUI)**.
   last 8 wakes (dark wakes included). `hwsmc log` prints both. The EC's clock
   runs slow, so its times are rough.
 - **Shutdown cause** (0.7.1): macOS's "Previous shutdown cause" (SMC key
-  `MSSD`) becomes 3 after a forced power-off instead of VirtualSMC's fixed 5,
-  if the EC answers before macOS asks. Everything else stays 5. A restart
-  leaves no entry in the EC's log.
+  `MSSD`) becomes 3 after a forced power-off instead of VirtualSMC's fixed 5.
+  macOS usually asks before the EC answers, so the value AppleSMC stored
+  (`ShutdownCause`) is corrected too, in time for `pmset -g log` (0.7.2). The
+  kernel's own log line still says 5 then. Everything else stays 5.
 - Switches in `Info.plist`: `WakeScreen` (lighting the screen), `ECLog`
   (reading the EC's log; without it no wake or shutdown cause can be found) and `WakeRecord`
   (all of the wake part, in the `PowerButton` section)

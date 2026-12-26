@@ -105,6 +105,11 @@
  *        Off with "ECLog" = false. The EC is now found by a notification
  *        instead of a look every second. The power button's wake name is
  *        EC.PowerButton, as on Intel MacBooks.
+ *      - 0.7.2 AppleSMC asks for MSSD before the EC answers (0.53 s against
+ *        0.81 s after start here) and keeps the answer as its "ShutdownCause"
+ *        property, which powerd reads about 3 s later for pmset's log. After a
+ *        forced power-off that property is corrected from 5 to 3; any other
+ *        value is left alone.
  *      - 0.2 "Events": every Huawei event is sent to user-space listeners as
  *        message kHWSMCMessageEvent with the event code as the argument.
  *
@@ -194,7 +199,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.7.1"
+#define HWSMC_VERSION "0.7.2"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -436,7 +441,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.7.1"),
+        parseModuleVersion("0.7.2"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -525,6 +530,8 @@ class HuaweiSMCWMI : public IOHIDEventService {
     bool fetchEntry(uint8_t no, EcEntry *e);
     void readLastShutdown();
     void publishLastShutdown();
+    void correctStoredCause();
+    bool     causeCorrected = false, causeRechecked = false;   /* 0.7.2 */
     LastShutdown lastDown;
     uint64_t ecAnsweredNs = 0;
     volatile bool earlyRead = false;          /* the EC's log is being read by readLastShutdown */
@@ -1437,6 +1444,13 @@ void HuaweiSMCWMI::ecLogTick()
     typedef EcLogReader<HuaweiSMCWMI> R;
     if (gWakeRecordOn && (tickCount == 100 || tickCount == 300)) findUsb();
     if (!ecLogOn || !ec || earlyRead) return;
+    if (!causeRechecked && ecAnsweredNs && nowNs() - ecAnsweredNs >= 1000000000ULL) {
+        causeRechecked = true;                  /* once: AppleSMC may have stored its 5 after us */
+        if (!causeCorrected) {
+            correctStoredCause();
+            if (causeCorrected) publishLastShutdown();
+        }
+    }
     if (!mssdShown && (atomic_load_explicit(&gMssdAskedNs, memory_order_relaxed) || tickCount == 600)) {
         mssdShown = true;
         publishLastShutdown();
@@ -1497,7 +1511,26 @@ void HuaweiSMCWMI::readLastShutdown()
     atomic_compare_exchange_strong_explicit(&gMssd, &good, (int32_t)shutdownForMacOS(lastDown),
                                             memory_order_relaxed, memory_order_relaxed);
     ecAnsweredNs = nowNs();
+    correctStoredCause();
     publishLastShutdown();
+}
+
+/* 0.7.2: what AppleSMC stored when it asked too early. Only a 5 that is known
+ * to be wrong is changed. */
+void HuaweiSMCWMI::correctStoredCause()
+{
+    if (causeCorrected || shutdownForMacOS(lastDown) != MSSD_FORCED) return;
+    OSDictionary *m = IOService::serviceMatching("AppleSMC");
+    OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+    if (m) m->release();
+    IOService *smc = it ? OSDynamicCast(IOService, it->getNextObject()) : nullptr;
+    if (smc) {
+        OSObject *o = smc->copyProperty("ShutdownCause");
+        OSString *v = OSDynamicCast(OSString, o);
+        if (v && v->isEqualTo("5")) causeCorrected = smc->setProperty("ShutdownCause", "3");
+        if (o) o->release();
+    }
+    if (it) it->release();
 }
 
 void HuaweiSMCWMI::publishLastShutdown()
@@ -1521,6 +1554,7 @@ void HuaweiSMCWMI::publishLastShutdown()
         dictSetNum(d, "macos-asked-ms", (int64_t)(t / 1000000ULL));
         dictSetNum(d, "macos-told", atomic_load_explicit(&gMssdTold, memory_order_relaxed));
     }
+    if (causeCorrected) dictSetNum(d, "macos-corrected", MSSD_FORCED);
     setProperty("last-shutdown", d);
     d->release();
 }
