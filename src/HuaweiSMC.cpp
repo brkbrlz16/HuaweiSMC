@@ -94,9 +94,17 @@
  *        button, and for the fingerprint reader when nothing else is on its
  *        controller, the display is told about user activity, as a key press
  *        does ("WakeScreen" in Info.plist turns that off). An empty "Wake
- *        Reason" is filled in: PWRB, EC.LidOpen, XHC0 or XHC1. Without clear
+ *        Reason" is filled in: EC.PowerButton, EC.LidOpen, XHC0 or XHC1. Without clear
  *        evidence nothing is named and the screen is left to macOS.
  *        "WakeRecord" = false turns all of this off. The pins are only read.
+ *      - 0.7.1 MSSD, macOS's "previous shutdown cause": 3 after a forced
+ *        power-off (EC code 0x06), 5 otherwise, as VirtualSMC always says. It
+ *        replaces VirtualSMC's key. The EC's two newest entries are read as
+ *        soon as macOS says the EC is there, because AppleSMC asks early;
+ *        "last-shutdown" shows both times. If the EC is later, macOS gets 5.
+ *        Off with "ECLog" = false. The EC is now found by a notification
+ *        instead of a look every second. The power button's wake name is
+ *        EC.PowerButton, as on Intel MacBooks.
  *      - 0.2 "Events": every Huawei event is sent to user-space listeners as
  *        message kHWSMCMessageEvent with the event code as the argument.
  *
@@ -186,7 +194,7 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 #define kIOACPIMessageDeviceNotification iokit_family_msg(sub_iokit_acpi, 0x10)
 #endif
 
-#define HWSMC_VERSION "0.7.0"
+#define HWSMC_VERSION "0.7.1"
 
 /* ---------------- power button (from PWRBNotify 1.0) ---------------- */
 
@@ -359,6 +367,30 @@ public:
 };
 
 /* 0.4: power keys, 'flt ' in watts like on real MacBooks */
+/* 0.7.1: MSSD. Only copies a value the kext already has; the first time it is
+ * asked for is noted. A value written by macOS stays until the next startup. */
+static _Atomic(int32_t)  gMssd = MSSD_GOOD;
+static _Atomic(uint64_t) gMssdAskedNs;       /* uptime of the first read, 0 = not yet */
+static _Atomic(int32_t)  gMssdTold;          /* what macOS got then */
+
+class HWShutdownKey : public VirtualSMCValue {
+protected:
+    SMC_RESULT readAccess() override {
+        int32_t v = atomic_load_explicit(&gMssd, memory_order_relaxed);
+        uint64_t none = 0, now;
+        clock_get_uptime(&now);
+        if (atomic_compare_exchange_strong_explicit(&gMssdAskedNs, &none, now, memory_order_relaxed, memory_order_relaxed))
+            atomic_store_explicit(&gMssdTold, v, memory_order_relaxed);
+        data[0] = (SMC_DATA)(int8_t)v;
+        return SmcSuccess;
+    }
+    SMC_RESULT update(const SMC_DATA *src) override {
+        atomic_store_explicit(&gMssd, (int32_t)(int8_t)src[0], memory_order_relaxed);
+        data[0] = src[0];
+        return SmcSuccess;
+    }
+};
+
 class HWPowerKey : public VirtualSMCValue {
     uint8_t index;
 protected:
@@ -404,7 +436,7 @@ class HuaweiSMCWMI : public IOHIDEventService {
     /* 0.3: VirtualSMC plugin */
     VirtualSMCAPI::Plugin vsmcPlugin {
         "HuaweiSMC",
-        parseModuleVersion("0.7.0"),
+        parseModuleVersion("0.7.1"),
         VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier = nullptr;
@@ -487,6 +519,16 @@ class HuaweiSMCWMI : public IOHIDEventService {
     bool fnGet(uint32_t *state);
     bool fnSet(uint32_t state);
     bool findEC();
+    IONotifier *ecNotifier = nullptr;         /* 0.7.1 */
+    static bool ecHandler(void *target, void *ref, IOService *svc, IONotifier *n);
+    void ecFound(IOACPIPlatformDevice *d);
+    bool fetchEntry(uint8_t no, EcEntry *e);
+    void readLastShutdown();
+    void publishLastShutdown();
+    LastShutdown lastDown;
+    uint64_t ecAnsweredNs = 0;
+    volatile bool earlyRead = false;          /* the EC's log is being read by readLastShutdown */
+    bool     mssdShown = false;
     IORegistryEntry *nvramEntry();
     void loadChargeLimitFromNVRAM();
     void saveChargeLimitToNVRAM(uint32_t v);
@@ -613,6 +655,39 @@ bool HuaweiSMCWMI::callInt(const char *name, uint32_t *out, int32_t arg)
  * methods kept working. So the kext no longer depends on the SSDT: it reads
  * and writes EC registers through macOS's own EC driver (readAddressSpace /
  * writeAddressSpace on the EC device), the same path ACPI uses. */
+void HuaweiSMCWMI::ecFound(IOACPIPlatformDevice *d)
+{
+    char path[256];
+    int len = sizeof(path);
+    if (d->getPath(path, &len, gIOServicePlane)) setProperty("ec-path", path);
+    setProperty("ec-found-after-tries", (unsigned long long)ecFindTries, 32);
+    uint8_t tb;
+    setProperty("ec-direct", ecRead(EC_ACPW, &tb));
+    IOLog("HuaweiSMC: EC found after %u tries\n", ecFindTries);
+}
+
+/* 0.7.1: macOS calls this once the EC's own driver has started, long before
+ * the first look on the tick. Runs on a normal thread. */
+bool HuaweiSMCWMI::ecHandler(void *target, void *, IOService *svc, IONotifier *)
+{
+    HuaweiSMCWMI *self = static_cast<HuaweiSMCWMI *>(target);
+    IOACPIPlatformDevice *d = OSDynamicCast(IOACPIPlatformDevice, svc);
+    if (!self || !d || self->ec) return true;
+    UInt64 val = 0;
+    IOACPIAddress a;
+    a.addr64 = EC_ACPW;
+    if (d->readAddressSpace(&val, kIOACPIAddressSpaceIDEmbeddedController, a, 8, 0, 0) != kIOReturnSuccess)
+        return true;                            /* not answering yet: the tick looks again */
+    d->retain();
+    self->earlyRead = self->ecLogOn;            /* before "ec" is set: keeps the tick off the log */
+    self->ec = d;
+    if (self->ecLogOn) self->readLastShutdown();
+    self->earlyRead = false;
+    self->ecFound(d);
+    return true;
+}
+
+/* Only if the notification brought nothing */
 bool HuaweiSMCWMI::findEC()
 {
     OSDictionary *m = IOService::nameMatching("PNP0C09");
@@ -623,18 +698,10 @@ bool HuaweiSMCWMI::findEC()
     OSObject *o;
     while ((o = it->getNextObject())) {
         IOACPIPlatformDevice *d = OSDynamicCast(IOACPIPlatformDevice, o);
-        if (d) { ec = d; ec->retain(); break; }
+        if (d) { d->retain(); ec = d; break; }
     }
     it->release();
-    if (ec) {
-        char path[256];
-        int len = sizeof(path);
-        if (ec->getPath(path, &len, gIOServicePlane)) setProperty("ec-path", path);
-        setProperty("ec-found-after-tries", (unsigned long long)ecFindTries, 32);
-        uint8_t tb;
-        setProperty("ec-direct", ecRead(EC_ACPW, &tb));
-        IOLog("HuaweiSMC: EC found after %u tries\n", ecFindTries);
-    }
+    if (ec) ecFound(ec);
     return ec != nullptr;
 }
 
@@ -1099,7 +1166,9 @@ void HuaweiSMCWMI::sharedTick()
     if (!ready) return;
     tickCount++;
 
-    if (!ec && (tickCount % 10) == 0 && ecFindTries < 600) {   /* every 1 s for up to 10 min */
+    /* 0.7.1: normally found by the notification already. Safety net: after
+     * 5 s, then every 10 s for up to 10 min. */
+    if (!ec && (tickCount % 100) == 50 && ecFindTries < 60) {
         ecFindTries++;
         if (findEC() && diagnostics) publishDiagnostics();
     }
@@ -1367,7 +1436,11 @@ void HuaweiSMCWMI::ecLogTick()
 {
     typedef EcLogReader<HuaweiSMCWMI> R;
     if (gWakeRecordOn && (tickCount == 100 || tickCount == 300)) findUsb();
-    if (!ecLogOn || !ec) return;
+    if (!ecLogOn || !ec || earlyRead) return;
+    if (!mssdShown && (atomic_load_explicit(&gMssdAskedNs, memory_order_relaxed) || tickCount == 600)) {
+        mssdShown = true;
+        publishLastShutdown();
+    }
     if (ecLog.busy()) {
         if (!ecLog.step(*this)) return;
         for (uint8_t i = 0; i < ecLog.nLog; i++) {
@@ -1380,6 +1453,76 @@ void HuaweiSMCWMI::ecLogTick()
         readEcClock();
         if (ecLog.startBoot(*this)) { publishBootCodes(); publishEcLog(); }
     }
+}
+
+/* ---------------- 0.7.1: how the last session ended ---------------- */
+
+/* One entry, waiting for it (2 ms steps, 20 ms at most): only for the read at
+ * startup, which has its own thread. */
+bool HuaweiSMCWMI::fetchEntry(uint8_t no, EcEntry *e)
+{
+    typedef EcLogReader<HuaweiSMCWMI> R;
+    *e = EcEntry();
+    e->no = no;
+    if (!no || !ask(no)) return false;
+    uint8_t v = 0, t[4] = {0, 0, 0, 0};
+    for (int k = 0; k < 10 && v != 0x80; k++) {
+        IOSleep(2);
+        if (!ecRead(R::CLAR, &v)) return false;
+    }
+    if (v != 0x80) return false;
+    bool ok = ecRead(R::WUCL, &e->wake) && ecRead(R::SDCL, &e->shut) && ecRead(R::SDCV, &e->extra);
+    for (uint8_t i = 0; i < 4; i++) ok = ecRead((uint8_t)(R::CTS4 + i), &t[i]) && ok;
+    e->ts = (uint32_t)t[0] | ((uint32_t)t[1] << 8) | ((uint32_t)t[2] << 16) | ((uint32_t)t[3] << 24);
+    e->ok = ok;
+    return ok;
+}
+
+void HuaweiSMCWMI::readLastShutdown()
+{
+    typedef EcLogReader<HuaweiSMCWMI> R;
+    uint8_t n = 0;
+    uint32_t boot = 0, now = 0;
+    EcEntry a, b;
+    if (ecRead(R::CLCN, &n) && ecTime(EC_LASTCODE + 2, &boot) && ecTime(EC_TESP, &now)) {
+        if (n) fetchEntry(n, &a);
+        if (n > 1) fetchEntry((uint8_t)(n - 1), &b);
+        if (n) lastDown = lastShutdown(a, b, boot, now);
+        else lastDown.kind = LastShutdown::NoEntry;
+    } else {
+        lastDown.kind = LastShutdown::NoAnswer;
+    }
+    /* unless macOS has written its own value meanwhile */
+    int32_t good = MSSD_GOOD;
+    atomic_compare_exchange_strong_explicit(&gMssd, &good, (int32_t)shutdownForMacOS(lastDown),
+                                            memory_order_relaxed, memory_order_relaxed);
+    ecAnsweredNs = nowNs();
+    publishLastShutdown();
+}
+
+void HuaweiSMCWMI::publishLastShutdown()
+{
+    OSDictionary *d = OSDictionary::withCapacity(6);
+    if (!d) return;
+    char buf[64];
+    switch (lastDown.kind) {
+        case LastShutdown::NotRead:  strlcpy(buf, "not read", sizeof(buf)); break;
+        case LastShutdown::NoAnswer: strlcpy(buf, "unknown: the EC didn't answer", sizeof(buf)); break;
+        case LastShutdown::NoEntry:  strlcpy(buf, "no shutdown recorded: a restart or reset", sizeof(buf)); break;
+        default:
+            if (lastDown.code == EC_SHUT_NORMAL)      strlcpy(buf, "shut down", sizeof(buf));
+            else if (lastDown.code == EC_SHUT_FORCED) strlcpy(buf, "forced power-off", sizeof(buf));
+            else snprintf(buf, sizeof(buf), "code 0x%02X, meaning unknown", lastDown.code);
+    }
+    dictSetStr(d, "cause", buf);
+    if (lastDown.kind == LastShutdown::Code) { snprintf(buf, sizeof(buf), "0x%02X", lastDown.code); dictSetStr(d, "ec-code", buf); }
+    if (ecAnsweredNs) dictSetNum(d, "ec-read-ms", (int64_t)(ecAnsweredNs / 1000000ULL));
+    if (uint64_t t = atomic_load_explicit(&gMssdAskedNs, memory_order_relaxed)) {
+        dictSetNum(d, "macos-asked-ms", (int64_t)(t / 1000000ULL));
+        dictSetNum(d, "macos-told", atomic_load_explicit(&gMssdTold, memory_order_relaxed));
+    }
+    setProperty("last-shutdown", d);
+    d->release();
 }
 
 /* ---------------- 0.7.0: what woke the laptop ---------------- */
@@ -1967,6 +2110,11 @@ void HuaweiSMCWMI::setupSmcKeys()
     static const SMC_DATA msxa[4] = { 'M', 'S', 'A', 'f' };
     addKey(SMC_MAKE_IDENTIFIER('M','S','X','A'), vsmcPlugin.data,
            valueWithData(msxa, sizeof(msxa), SmcKeyTypeCh8s, nullptr, ro));
+    /* 0.7.1: takes the place of VirtualSMC's fixed 5; same type and attributes */
+    if (ecLogOn)
+        addKey(SMC_MAKE_IDENTIFIER('M','S','S','D'), vsmcPlugin.data,
+               valueWithSint8(MSSD_GOOD, new HWShutdownKey,
+                              SMC_KEY_ATTRIBUTE_READ | SMC_KEY_ATTRIBUTE_WRITE | SMC_KEY_ATTRIBUTE_FUNCTION));
     qsort(const_cast<VirtualSMCKeyValue *>(vsmcPlugin.data.data()), vsmcPlugin.data.size(),
           sizeof(VirtualSMCKeyValue), VirtualSMCKeyValue::compare);
     setProperty("smc-keys", (unsigned long long)vsmcPlugin.data.size(), 32);
@@ -2262,9 +2410,13 @@ bool HuaweiSMCWMI::start(IOService *provider)
             fanMaxRpm[i] = fm->unsigned32BitValue();
     }
 
-    /* EC0 sits under PCI0/LPC0 and is usually registered after us, so it is
-     * looked up again on the tick until found (0.2.4). */
-    if (!findEC()) setProperty("ec-direct", false);
+    /* EC0 sits under PCI0/LPC0 and is usually registered after us: macOS says
+     * when its driver has started (0.7.1). */
+    setProperty("ec-direct", false);
+    if (OSDictionary *em = IOService::nameMatching("PNP0C09")) {
+        ecNotifier = IOService::addMatchingNotification(gIOMatchedNotification, em, &HuaweiSMCWMI::ecHandler, this);
+        em->release();
+    }
     setProperty("event-message-type", (unsigned long long)kHWSMCMessageEvent, 32);
     setProperty("globe-mode", mode == kGlobeOff ? "Off" : mode == kGlobeHuaweiKey ? "HuaweiKey" : "FnTap");
 
@@ -2299,6 +2451,7 @@ void HuaweiSMCWMI::stop(IOService *provider)
     if (gWMI == this) gWMI = nullptr;
     if (pmNotifier) { pmNotifier->remove(); pmNotifier = nullptr; }
     if (vsmcNotifier) { vsmcNotifier->remove(); vsmcNotifier = nullptr; }
+    if (ecNotifier) { ecNotifier->remove(); ecNotifier = nullptr; }
     if (usbAdded) { usbAdded->remove(); usbAdded = nullptr; }
     if (usbGone) { usbGone->remove(); usbGone = nullptr; }
     super::stop(provider);

@@ -30,7 +30,7 @@ project **[HuaweiSMCGUI](https://github.com/brkbrlz16/HuaweiSMCGUI)**.
 - **Performance mode** through Huawei's own firmware method (as PC Manager does)
 - **Wake causes** (0.7.0): after sleep, the kext asks the laptop's embedded
   controller (EC) what woke it and gives macOS the name if it has none
-  (`PWRB`, `EC.LidOpen`, `XHC0`, `XHC1`). The screen lights up by itself for the
+  (`EC.PowerButton`, `EC.LidOpen`, `XHC0`, `XHC1`). The screen lights up by itself for the
   power button, and for the fingerprint reader when no other device is in a
   bottom USB port. Other wakes are left to macOS, so a dropped Bluetooth
   connection stays dark. Unclear causes stay blank. No polling: it runs only
@@ -38,8 +38,12 @@ project **[HuaweiSMCGUI](https://github.com/brkbrlz16/HuaweiSMCGUI)**.
 - **Shutdown and wake log**: the EC's own log, read once at startup, and the
   last 8 wakes (dark wakes included). `hwsmc log` prints both. The EC's clock
   runs slow, so its times are rough.
+- **Shutdown cause** (0.7.1): macOS's "Previous shutdown cause" (SMC key
+  `MSSD`) becomes 3 after a forced power-off instead of VirtualSMC's fixed 5,
+  if the EC answers before macOS asks. Everything else stays 5. A restart
+  leaves no entry in the EC's log.
 - Switches in `Info.plist`: `WakeScreen` (lighting the screen), `ECLog`
-  (reading the EC's log; without it no cause can be found) and `WakeRecord`
+  (reading the EC's log; without it no wake or shutdown cause can be found) and `WakeRecord`
   (all of the wake part, in the `PowerButton` section)
 - **CPU Tuning relay**: passes the settings pane's CPU Tuning requests to
   HuaweiSMCGUI's root service, which applies them through DrogaBox's

@@ -1,5 +1,5 @@
 /*
- * HuaweiSMC - EC shutdown/wake log reader and wake causes (0.6.0, 0.7.0)
+ * HuaweiSMC - EC shutdown/wake log reader and wake causes (0.6.0 - 0.7.1)
  * Copyright (c) 2026 brkbrlz16. BSD 3-Clause License, see LICENSE.
  *
  * Nothing in this file touches the hardware or IOKit by itself, so it can be
@@ -260,7 +260,7 @@ static inline bool wakeLightsScreen(WakeCause c) { return c == WakeButton || c =
 static inline const char *wakeName(WakeCause c)
 {
     switch (c) {
-        case WakeButton: return "PWRB";
+        case WakeButton: return "EC.PowerButton";     /* as on Intel MacBooks */
         case WakeLid:    return "EC.LidOpen";
         case WakeXhc0:   return "XHC0";
         case WakeReader:
@@ -280,6 +280,48 @@ static inline const char *wakeText(WakeCause c)
         case WakeXhc1:    return "a device in a bottom USB port, or the fingerprint reader";
         default:          return "unclear";
     }
+}
+
+/* ---------------- 0.7.1: how the last session ended ---------------- */
+
+/* The EC's shutdown codes, from tests on the MateBook 16. A restart leaves no
+ * entry at all. */
+#define EC_SHUT_NORMAL 0x01
+#define EC_SHUT_SLEEP  0x03
+#define EC_SHUT_FORCED 0x06         /* power button held until it was off */
+#define EC_WAKE_START  0x01
+
+/* macOS's "previous shutdown cause" (SMC key MSSD) */
+#define MSSD_GOOD   5
+#define MSSD_FORCED 3
+
+struct LastShutdown {
+    enum Kind : uint8_t { NotRead, NoAnswer, NoEntry, Code } kind = NotRead;
+    uint8_t code = 0;
+};
+
+/* newest, before: the EC's two newest entries. bootTs: the time of Huawei's
+ * latest boot code, written at every cold start and at wakes but not at a
+ * restart. The entries' own times can't be used for that: the EC stamps the
+ * startup before the firmware has set its slow clock right. */
+static inline LastShutdown lastShutdown(const EcEntry &newest, const EcEntry &before, uint32_t bootTs, uint32_t ecNow)
+{
+    LastShutdown r;
+    if (!newest.ok) { r.kind = LastShutdown::NoAnswer; return r; }
+    int64_t age = (int64_t)ecNow - (int64_t)bootTs;
+    r.kind = LastShutdown::NoEntry;
+    if (age < -3 || age > 180) return r;                        /* not a cold start: a restart */
+    if (newest.shut) r.code = newest.shut;                      /* the startup wasn't logged */
+    else if (newest.wake == EC_WAKE_START && before.ok) r.code = before.shut;
+    if (r.code == EC_SHUT_SLEEP) r.code = 0;                    /* that was a sleep, not a shutdown */
+    if (r.code) r.kind = LastShutdown::Code;
+    return r;
+}
+
+/* Only the forced power-off is known for certain to be a bad one. */
+static inline int8_t shutdownForMacOS(const LastShutdown &l)
+{
+    return l.kind == LastShutdown::Code && l.code == EC_SHUT_FORCED ? MSSD_FORCED : MSSD_GOOD;
 }
 
 #endif
