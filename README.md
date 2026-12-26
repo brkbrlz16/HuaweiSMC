@@ -28,6 +28,10 @@ project **[HuaweiSMCGUI](https://github.com/brkbrlz16/HuaweiSMCGUI)**.
 - **Battery details**: capacity, health, cycles, cell voltages, manufacture
   date, serial
 - **Performance mode** through Huawei's own firmware method (as PC Manager does)
+- **Shutdown and wake log** (0.6.0, measuring only): the EC's own log of
+  shutdowns and wakes, read once at startup, and a record of the last 8 wakes
+  (dark wakes included) with the GPIO pins, ACPI status, the USB controllers'
+  wake signals and macOS's wake type and reason. `hwsmc log` prints both. The codes' meanings aren't known yet.
 - **CPU Tuning relay**: passes the settings pane's CPU Tuning requests to
   HuaweiSMCGUI's root service, which applies them through DrogaBox's
   AMDRyzenCPUPowerManagement kext
@@ -67,6 +71,8 @@ In the kext's `Info.plist` (`HuaweiWMI` personality):
 | `Controls` | `true`, `false` (accept settings from the helper and pane) | `true` |
 | `Events` | `true`, `false` (send hotkeys to the helper) | `true` |
 | `Diagnostics` | `true`, `false` (publish values in ioreg every 5 s) | `false` |
+| `ECLog` | `true`, `false` (read the EC's shutdown and wake log) | `true` |
+| `WakeRecord` | `true`, `false` (record each wake; in the `PowerButton` personality) | `true` |
 | `FanMaxRPMLeft`, `FanMaxRPMRight` | reported fan maximum | `4500`, `4400` |
 
 Everything else is set from System Settings → HuaweiSMC, or with `hwsmc`.
@@ -77,6 +83,9 @@ Everything else is set from System Settings → HuaweiSMC, or with `hwsmc`.
   the next Fn+F-key combo. Set `GlobeKey` to `HuaweiKey` if that bothers you.
 - **Keyboard backlight level** can only be read: the EC ignores writes, including
   through Huawei's own WMI method. F3 changes it.
+- **EC log**: reading an entry writes its number to the EC, as Huawei's own
+  method does. The newest entry is read twice first, and reading stops for good
+  if that changes the log. The GPIO and ACPI registers are only read.
 - **Fans** can only be read: the firmware has no fan-control interface.
 - **Custom charge limit** overrides macOS's own charge limit while it is on.
 - The EC can keep the charge thresholds without enforcing them after a restart

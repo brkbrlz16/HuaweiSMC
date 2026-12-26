@@ -6,7 +6,7 @@ BIN      := $(KEXT)/Contents/MacOS/HuaweiSMC
 
 COMMON := -arch x86_64 -mmacosx-version-min=10.13 -isysroot $(SYSROOT) \
           -I$(SDK_DIR)/Headers -ILilu/Lilu -IVirtualSMC \
-          -DPRODUCT_NAME=HuaweiSMC -DMODULE_VERSION=0.5.1 \
+          -DPRODUCT_NAME=HuaweiSMC -DMODULE_VERSION=0.6.0 \
           -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
           -fno-builtin -fno-common -fno-stack-protector \
           -mkernel -fapple-kext -O2 -Wall -Wno-unused-parameter -Wno-deprecated-declarations -Wno-mismatched-tags
@@ -20,7 +20,7 @@ LINK := clang++ -arch x86_64 -mmacosx-version-min=10.13 -isysroot $(SYSROOT) \
 
 all: $(BIN) $(KEXT)/Contents/Info.plist
 
-$(OUT)/HuaweiSMC.o: src/HuaweiSMC.cpp
+$(OUT)/HuaweiSMC.o: src/HuaweiSMC.cpp src/WakeLog.hpp
 	@mkdir -p $(OUT)
 	clang++ $(CXXFLAGS) -c $< -o $@
 

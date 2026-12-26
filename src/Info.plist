@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.5.1</string>
+	<string>0.6.0</string>
 	<key>CFBundleVersion</key>
-	<string>0.5.1</string>
+	<string>0.6.0</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>PowerButton</key>
@@ -34,6 +34,8 @@
 			<integer>1000</integer>
 			<key>IOProviderClass</key>
 			<string>IOACPIPlatformDevice</string>
+			<key>WakeRecord</key>
+			<true/>
 		</dict>
 		<key>HuaweiWMI</key>
 		<dict>
@@ -60,6 +62,8 @@
 			<key>Events</key>
 			<true/>
 			<key>SMCKeys</key>
+			<true/>
+			<key>ECLog</key>
 			<true/>
 			<key>FanMaxRPMLeft</key>
 			<integer>4500</integer>

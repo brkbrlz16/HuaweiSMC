@@ -26,6 +26,8 @@ distributed with it.
   SSDTs).
 - **Linux `huawei-wmi` driver** by Ayman Bagabas: reference for Huawei's WMI
   interface and hotkey event codes.
+- **Linux `pinctrl-amd` driver**: reference for the bits of AMD's GPIO pin
+  registers (wake and interrupt flags).
 - **Linux `ec_sys`**: used on a live USB to confirm EC registers.
 - **[YogaSMC](https://github.com/zhen-zen/YogaSMC)** by zhen-zen: the idea of a
   vendor WMI/EC companion kext for laptops, with a settings app.
